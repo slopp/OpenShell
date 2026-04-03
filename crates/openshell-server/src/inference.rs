@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use openshell_core::proto::{
-    ClusterInferenceConfig, GetClusterInferenceRequest, GetClusterInferenceResponse,
-    GetInferenceBundleRequest, GetInferenceBundleResponse, InferenceRoute, Provider, ResolvedRoute,
+    AddInferenceModelRequest, AddInferenceModelResponse, ClusterInferenceConfig,
+    GetClusterInferenceRequest, GetClusterInferenceResponse, GetInferenceBundleRequest,
+    GetInferenceBundleResponse, InferenceModelEntry, InferenceRoute, Provider,
+    RemoveInferenceModelRequest, RemoveInferenceModelResponse, ResolvedRoute,
     SetClusterInferenceRequest, SetClusterInferenceResponse, ValidatedEndpoint,
     inference_server::Inference,
 };
@@ -108,6 +110,35 @@ impl Inference for InferenceService {
         }))
     }
 
+    async fn add_inference_model(
+        &self,
+        request: Request<AddInferenceModelRequest>,
+    ) -> Result<Response<AddInferenceModelResponse>, Status> {
+        let req = request.into_inner();
+        let route_name = effective_route_name(&req.route_name)?;
+        let response = add_model_to_route(
+            self.state.store.as_ref(),
+            route_name,
+            &req.provider_name,
+            &req.model_id,
+            req.timeout_secs,
+            !req.no_verify,
+        )
+        .await?;
+        Ok(Response::new(response))
+    }
+
+    async fn remove_inference_model(
+        &self,
+        request: Request<RemoveInferenceModelRequest>,
+    ) -> Result<Response<RemoveInferenceModelResponse>, Status> {
+        let req = request.into_inner();
+        let route_name = effective_route_name(&req.route_name)?;
+        let response =
+            remove_model_from_route(self.state.store.as_ref(), route_name, &req.model_id).await?;
+        Ok(Response::new(response))
+    }
+
     async fn get_cluster_inference(
         &self,
         request: Request<GetClusterInferenceRequest>,
@@ -143,6 +174,7 @@ impl Inference for InferenceService {
             version: route.version,
             route_name: route_name.to_string(),
             timeout_secs: config.timeout_secs,
+            additional_models: config.additional_models.clone(),
         }))
     }
 }
@@ -206,6 +238,157 @@ async fn upsert_cluster_inference_route(
         .map_err(|e| Status::internal(format!("persist route failed: {e}")))?;
 
     Ok(UpsertedInferenceRoute { route, validation })
+}
+
+/// Add an additional model to an existing inference route.
+///
+/// The primary model is set via `upsert_cluster_inference_route`; this function
+/// appends extra models that are served through the same route name and
+/// selected by the `model` field in client requests.
+async fn add_model_to_route(
+    store: &Store,
+    route_name: &str,
+    provider_name: &str,
+    model_id: &str,
+    timeout_secs: u64,
+    verify: bool,
+) -> Result<AddInferenceModelResponse, Status> {
+    if provider_name.trim().is_empty() {
+        return Err(Status::invalid_argument("provider_name is required"));
+    }
+    if model_id.trim().is_empty() {
+        return Err(Status::invalid_argument("model_id is required"));
+    }
+
+    // Verify the provider exists and can resolve.
+    let provider = store
+        .get_message_by_name::<Provider>(provider_name)
+        .await
+        .map_err(|e| Status::internal(format!("fetch provider failed: {e}")))?
+        .ok_or_else(|| {
+            Status::failed_precondition(format!("provider '{provider_name}' not found"))
+        })?;
+
+    if verify {
+        let resolved = resolve_provider_route(&provider)?;
+        verify_provider_endpoint(provider_name, model_id, &resolved).await?;
+    }
+
+    let route = store
+        .get_message_by_name::<InferenceRoute>(route_name)
+        .await
+        .map_err(|e| Status::internal(format!("fetch route failed: {e}")))?
+        .ok_or_else(|| {
+            Status::failed_precondition(format!(
+                "route '{route_name}' is not configured; set a primary model first with \
+                 'openshell inference set --provider <name> --model <id>'"
+            ))
+        })?;
+
+    let mut config = route
+        .config
+        .ok_or_else(|| Status::internal("managed route missing config"))?;
+
+    // Check for duplicate model_id.
+    if config.model_id == model_id {
+        return Err(Status::already_exists(format!(
+            "model '{model_id}' is already the primary model on route '{route_name}'"
+        )));
+    }
+    if config
+        .additional_models
+        .iter()
+        .any(|m| m.model_id == model_id)
+    {
+        return Err(Status::already_exists(format!(
+            "model '{model_id}' is already configured on route '{route_name}'"
+        )));
+    }
+
+    config.additional_models.push(InferenceModelEntry {
+        provider_name: provider_name.to_string(),
+        model_id: model_id.to_string(),
+        timeout_secs,
+    });
+
+    let total_models = 1 + config.additional_models.len() as u32;
+
+    let updated = InferenceRoute {
+        id: route.id,
+        name: route.name,
+        config: Some(config),
+        version: route.version.saturating_add(1),
+    };
+
+    store
+        .put_message(&updated)
+        .await
+        .map_err(|e| Status::internal(format!("persist route failed: {e}")))?;
+
+    Ok(AddInferenceModelResponse {
+        provider_name: provider_name.to_string(),
+        model_id: model_id.to_string(),
+        route_name: route_name.to_string(),
+        total_models,
+    })
+}
+
+/// Remove an additional model from an inference route.
+async fn remove_model_from_route(
+    store: &Store,
+    route_name: &str,
+    model_id: &str,
+) -> Result<RemoveInferenceModelResponse, Status> {
+    if model_id.trim().is_empty() {
+        return Err(Status::invalid_argument("model_id is required"));
+    }
+
+    let route = store
+        .get_message_by_name::<InferenceRoute>(route_name)
+        .await
+        .map_err(|e| Status::internal(format!("fetch route failed: {e}")))?
+        .ok_or_else(|| Status::not_found(format!("route '{route_name}' is not configured")))?;
+
+    let mut config = route
+        .config
+        .ok_or_else(|| Status::internal("managed route missing config"))?;
+
+    let initial_len = config.additional_models.len();
+    config.additional_models.retain(|m| m.model_id != model_id);
+    let removed = config.additional_models.len() < initial_len;
+
+    if !removed {
+        if config.model_id == model_id {
+            return Err(Status::invalid_argument(format!(
+                "cannot remove the primary model '{model_id}'; use 'openshell inference set' to change it"
+            )));
+        }
+        return Ok(RemoveInferenceModelResponse {
+            removed: false,
+            route_name: route_name.to_string(),
+            total_models: 1 + config.additional_models.len() as u32,
+        });
+    }
+
+    let total_models = 1 + config.additional_models.len() as u32;
+
+    let updated = InferenceRoute {
+        id: route.id,
+        name: route.name,
+        config: Some(config),
+        version: route.version.saturating_add(1),
+    };
+
+    store
+        .put_message(&updated)
+        .await
+        .map_err(|e| Status::internal(format!("persist route failed: {e}")))?;
+
+    Ok(RemoveInferenceModelResponse {
+        removed: true,
+        route_name: route_name.to_string(),
+        total_models,
+    })
 }
 
 fn build_cluster_inference_config(
@@ -379,10 +562,18 @@ fn find_provider_config_value(provider: &Provider, preferred_keys: &[&str]) -> O
 }
 
 /// Resolve the inference bundle (all managed routes + revision hash).
+///
+/// For routes with additional models, each model entry is expanded into a
+/// separate `ResolvedRoute` in the bundle. The sandbox router uses the
+/// `model` field in the client request to select the correct route.
 async fn resolve_inference_bundle(store: &Store) -> Result<GetInferenceBundleResponse, Status> {
     let mut routes = Vec::new();
-    if let Some(r) = resolve_route_by_name(store, CLUSTER_INFERENCE_ROUTE_NAME).await? {
-        routes.push(r);
+    if let Some(primary) = resolve_route_by_name(store, CLUSTER_INFERENCE_ROUTE_NAME).await? {
+        // Expand additional models into separate resolved routes.
+        let additional =
+            resolve_additional_models(store, CLUSTER_INFERENCE_ROUTE_NAME).await?;
+        routes.push(primary);
+        routes.extend(additional);
     }
     if let Some(r) = resolve_route_by_name(store, SANDBOX_SYSTEM_ROUTE_NAME).await? {
         routes.push(r);
@@ -414,6 +605,73 @@ async fn resolve_inference_bundle(store: &Store) -> Result<GetInferenceBundleRes
         revision,
         generated_at_ms: now_ms,
     })
+}
+
+/// Resolve additional model entries on a route into separate `ResolvedRoute` values.
+///
+/// Each additional model is resolved independently from its provider, producing
+/// a distinct route that the sandbox router can select via model-hint matching.
+async fn resolve_additional_models(
+    store: &Store,
+    route_name: &str,
+) -> Result<Vec<ResolvedRoute>, Status> {
+    let route = store
+        .get_message_by_name::<InferenceRoute>(route_name)
+        .await
+        .map_err(|e| Status::internal(format!("fetch route failed: {e}")))?;
+
+    let Some(route) = route else {
+        return Ok(Vec::new());
+    };
+    let Some(config) = route.config.as_ref() else {
+        return Ok(Vec::new());
+    };
+
+    let mut resolved = Vec::with_capacity(config.additional_models.len());
+    for entry in &config.additional_models {
+        if entry.provider_name.trim().is_empty() || entry.model_id.trim().is_empty() {
+            continue;
+        }
+
+        let provider = store
+            .get_message_by_name::<Provider>(&entry.provider_name)
+            .await
+            .map_err(|e| Status::internal(format!("fetch provider failed: {e}")))?;
+
+        let Some(provider) = provider else {
+            tracing::warn!(
+                provider = %entry.provider_name,
+                model = %entry.model_id,
+                "skipping additional model: provider not found"
+            );
+            continue;
+        };
+
+        let provider_route = match resolve_provider_route(&provider) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(
+                    provider = %entry.provider_name,
+                    model = %entry.model_id,
+                    error = %e.message(),
+                    "skipping additional model: provider resolution failed"
+                );
+                continue;
+            }
+        };
+
+        resolved.push(ResolvedRoute {
+            name: route_name.to_string(),
+            base_url: provider_route.route.endpoint,
+            model_id: entry.model_id.clone(),
+            api_key: provider_route.route.api_key,
+            protocols: provider_route.route.protocols,
+            provider_type: provider_route.provider_type,
+            timeout_secs: entry.timeout_secs,
+        });
+    }
+
+    Ok(resolved)
 }
 
 async fn resolve_route_by_name(
@@ -1026,5 +1284,181 @@ mod tests {
     fn effective_route_name_rejects_unknown_name() {
         let err = effective_route_name("unknown-route").unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn add_model_appends_to_existing_route() {
+        let store = Store::connect("sqlite::memory:?cache=shared")
+            .await
+            .expect("store");
+
+        let primary_provider = make_provider("nvidia-dev", "nvidia", "NVIDIA_API_KEY", "nvapi-1");
+        store
+            .put_message(&primary_provider)
+            .await
+            .expect("persist primary provider");
+
+        let vision_provider = make_provider("nvidia-vision", "nvidia", "NVIDIA_API_KEY", "nvapi-2");
+        store
+            .put_message(&vision_provider)
+            .await
+            .expect("persist vision provider");
+
+        // Set up primary route.
+        upsert_cluster_inference_route(
+            &store,
+            CLUSTER_INFERENCE_ROUTE_NAME,
+            "nvidia-dev",
+            "nvidia/nemotron-3-super-120b",
+            0,
+            false,
+        )
+        .await
+        .expect("primary route should succeed");
+
+        // Add a vision model.
+        let result = add_model_to_route(
+            &store,
+            CLUSTER_INFERENCE_ROUTE_NAME,
+            "nvidia-vision",
+            "nvidia/nemotron-3-nano-omni-30b",
+            0,
+            false,
+        )
+        .await
+        .expect("add model should succeed");
+
+        assert_eq!(result.total_models, 2);
+        assert_eq!(result.model_id, "nvidia/nemotron-3-nano-omni-30b");
+    }
+
+    #[tokio::test]
+    async fn add_model_rejects_duplicate() {
+        let store = Store::connect("sqlite::memory:?cache=shared")
+            .await
+            .expect("store");
+
+        let provider = make_provider("nvidia-dev", "nvidia", "NVIDIA_API_KEY", "nvapi-1");
+        store
+            .put_message(&provider)
+            .await
+            .expect("persist provider");
+
+        upsert_cluster_inference_route(
+            &store,
+            CLUSTER_INFERENCE_ROUTE_NAME,
+            "nvidia-dev",
+            "nvidia/nemotron-3-super-120b",
+            0,
+            false,
+        )
+        .await
+        .expect("primary route should succeed");
+
+        let err = add_model_to_route(
+            &store,
+            CLUSTER_INFERENCE_ROUTE_NAME,
+            "nvidia-dev",
+            "nvidia/nemotron-3-super-120b",
+            0,
+            false,
+        )
+        .await
+        .expect_err("duplicate primary model should fail");
+
+        assert_eq!(err.code(), tonic::Code::AlreadyExists);
+    }
+
+    #[tokio::test]
+    async fn remove_model_removes_additional_model() {
+        let store = Store::connect("sqlite::memory:?cache=shared")
+            .await
+            .expect("store");
+
+        let provider = make_provider("nvidia-dev", "nvidia", "NVIDIA_API_KEY", "nvapi-1");
+        store
+            .put_message(&provider)
+            .await
+            .expect("persist provider");
+
+        upsert_cluster_inference_route(
+            &store,
+            CLUSTER_INFERENCE_ROUTE_NAME,
+            "nvidia-dev",
+            "nvidia/nemotron-3-super-120b",
+            0,
+            false,
+        )
+        .await
+        .expect("primary route should succeed");
+
+        add_model_to_route(
+            &store,
+            CLUSTER_INFERENCE_ROUTE_NAME,
+            "nvidia-dev",
+            "nvidia/nemotron-3-nano-omni-30b",
+            0,
+            false,
+        )
+        .await
+        .expect("add should succeed");
+
+        let result = remove_model_from_route(
+            &store,
+            CLUSTER_INFERENCE_ROUTE_NAME,
+            "nvidia/nemotron-3-nano-omni-30b",
+        )
+        .await
+        .expect("remove should succeed");
+
+        assert!(result.removed);
+        assert_eq!(result.total_models, 1);
+    }
+
+    #[tokio::test]
+    async fn bundle_includes_additional_models_as_separate_routes() {
+        let store = Store::connect("sqlite::memory:?cache=shared")
+            .await
+            .expect("store");
+
+        let provider = make_provider("nvidia-dev", "nvidia", "NVIDIA_API_KEY", "nvapi-test");
+        store
+            .put_message(&provider)
+            .await
+            .expect("persist provider");
+
+        upsert_cluster_inference_route(
+            &store,
+            CLUSTER_INFERENCE_ROUTE_NAME,
+            "nvidia-dev",
+            "nvidia/nemotron-3-super-120b",
+            0,
+            false,
+        )
+        .await
+        .expect("primary route");
+
+        add_model_to_route(
+            &store,
+            CLUSTER_INFERENCE_ROUTE_NAME,
+            "nvidia-dev",
+            "nvidia/nemotron-3-nano-omni-30b",
+            120,
+            false,
+        )
+        .await
+        .expect("add model");
+
+        let bundle = resolve_inference_bundle(&store)
+            .await
+            .expect("bundle should resolve");
+
+        // Should have 2 user routes: primary + additional
+        assert_eq!(bundle.routes.len(), 2);
+        assert_eq!(bundle.routes[0].name, CLUSTER_INFERENCE_ROUTE_NAME);
+        assert_eq!(bundle.routes[0].model_id, "nvidia/nemotron-3-super-120b");
+        assert_eq!(bundle.routes[1].name, CLUSTER_INFERENCE_ROUTE_NAME);
+        assert_eq!(bundle.routes[1].model_id, "nvidia/nemotron-3-nano-omni-30b");
+        assert_eq!(bundle.routes[1].timeout_secs, 120);
     }
 }

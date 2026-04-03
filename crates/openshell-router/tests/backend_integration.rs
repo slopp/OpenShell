@@ -67,6 +67,7 @@ async fn proxy_forwards_request_to_backend() {
             vec![("content-type".to_string(), "application/json".to_string())],
             bytes::Bytes::from(body),
             &candidates,
+            None,
         )
         .await
         .unwrap();
@@ -99,6 +100,7 @@ async fn proxy_upstream_401_returns_error() {
             vec![],
             bytes::Bytes::new(),
             &candidates,
+            None,
         )
         .await
         .unwrap();
@@ -129,6 +131,7 @@ async fn proxy_no_compatible_route_returns_error() {
             vec![],
             bytes::Bytes::new(),
             &candidates,
+            None,
         )
         .await
         .unwrap_err();
@@ -162,6 +165,7 @@ async fn proxy_strips_auth_header() {
             vec![("authorization".to_string(), "Bearer client-key".to_string())],
             bytes::Bytes::new(),
             &candidates,
+            None,
         )
         .await
         .unwrap();
@@ -197,6 +201,7 @@ async fn proxy_mock_route_returns_canned_response() {
             vec![("content-type".to_string(), "application/json".to_string())],
             bytes::Bytes::from(body),
             &candidates,
+            None,
         )
         .await
         .unwrap();
@@ -242,6 +247,7 @@ async fn proxy_overrides_model_in_request_body() {
             vec![("content-type".to_string(), "application/json".to_string())],
             bytes::Bytes::from(body),
             &candidates,
+            None,
         )
         .await
         .unwrap();
@@ -280,6 +286,7 @@ async fn proxy_inserts_model_when_absent_from_body() {
             vec![("content-type".to_string(), "application/json".to_string())],
             bytes::Bytes::from(body),
             &candidates,
+            None,
         )
         .await
         .unwrap();
@@ -336,6 +343,7 @@ async fn proxy_uses_x_api_key_for_anthropic_route() {
             ],
             bytes::Bytes::from(body),
             &candidates,
+            None,
         )
         .await
         .unwrap();
@@ -385,6 +393,7 @@ async fn proxy_anthropic_does_not_send_bearer_auth() {
             vec![("content-type".to_string(), "application/json".to_string())],
             bytes::Bytes::from(b"{}".to_vec()),
             &candidates,
+            None,
         )
         .await
         .unwrap();
@@ -442,6 +451,7 @@ async fn proxy_forwards_client_anthropic_version_header() {
             ],
             bytes::Bytes::from(body),
             &candidates,
+            None,
         )
         .await
         .unwrap();
@@ -467,4 +477,148 @@ fn config_resolves_routes_with_protocol() {
     };
     let routes = config.resolve_routes().unwrap();
     assert_eq!(routes[0].protocols, vec!["openai_chat_completions"]);
+}
+
+/// Multi-model routing: when two routes are configured with different models,
+/// the model_hint parameter selects the correct backend.
+#[tokio::test]
+async fn proxy_model_hint_selects_correct_route() {
+    let text_server = MockServer::start().await;
+    let vision_server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_partial_json(serde_json::json!({
+            "model": "text/llama-70b"
+        })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"model": "text/llama-70b"})),
+        )
+        .mount(&text_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_partial_json(serde_json::json!({
+            "model": "vision/omni-30b"
+        })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"model": "vision/omni-30b"})),
+        )
+        .mount(&vision_server)
+        .await;
+
+    let candidates = vec![
+        ResolvedRoute {
+            name: "inference.local".to_string(),
+            endpoint: text_server.uri(),
+            model: "text/llama-70b".to_string(),
+            api_key: "key-1".to_string(),
+            protocols: vec!["openai_chat_completions".to_string()],
+            auth: AuthHeader::Bearer,
+            default_headers: Vec::new(),
+            timeout: openshell_router::config::DEFAULT_ROUTE_TIMEOUT,
+        },
+        ResolvedRoute {
+            name: "inference.local".to_string(),
+            endpoint: vision_server.uri(),
+            model: "vision/omni-30b".to_string(),
+            api_key: "key-2".to_string(),
+            protocols: vec!["openai_chat_completions".to_string()],
+            auth: AuthHeader::Bearer,
+            default_headers: Vec::new(),
+            timeout: openshell_router::config::DEFAULT_ROUTE_TIMEOUT,
+        },
+    ];
+
+    let router = Router::new().unwrap();
+
+    // Request with model_hint selects the vision route.
+    let body = serde_json::to_vec(&serde_json::json!({
+        "model": "vision/omni-30b",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "What is in this image?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBOR..."}}
+        ]}]
+    }))
+    .unwrap();
+
+    let response = router
+        .proxy_with_candidates(
+            "openai_chat_completions",
+            "POST",
+            "/v1/chat/completions",
+            vec![("content-type".to_string(), "application/json".to_string())],
+            bytes::Bytes::from(body),
+            &candidates,
+            Some("vision/omni-30b"),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status, 200);
+    let resp_body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(resp_body["model"], "vision/omni-30b");
+}
+
+/// Without model_hint, the first protocol-matching route is selected (backward compat).
+#[tokio::test]
+async fn proxy_without_model_hint_uses_first_route() {
+    let mock_server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"model": "text/llama-70b"})),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let candidates = vec![
+        ResolvedRoute {
+            name: "inference.local".to_string(),
+            endpoint: mock_server.uri(),
+            model: "text/llama-70b".to_string(),
+            api_key: "key-1".to_string(),
+            protocols: vec!["openai_chat_completions".to_string()],
+            auth: AuthHeader::Bearer,
+            default_headers: Vec::new(),
+            timeout: openshell_router::config::DEFAULT_ROUTE_TIMEOUT,
+        },
+        ResolvedRoute {
+            name: "inference.local".to_string(),
+            endpoint: "http://should-not-be-called:9999".to_string(),
+            model: "vision/omni-30b".to_string(),
+            api_key: "key-2".to_string(),
+            protocols: vec!["openai_chat_completions".to_string()],
+            auth: AuthHeader::Bearer,
+            default_headers: Vec::new(),
+            timeout: openshell_router::config::DEFAULT_ROUTE_TIMEOUT,
+        },
+    ];
+
+    let router = Router::new().unwrap();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "model": "anything",
+        "messages": [{"role": "user", "content": "hello"}]
+    }))
+    .unwrap();
+
+    let response = router
+        .proxy_with_candidates(
+            "openai_chat_completions",
+            "POST",
+            "/v1/chat/completions",
+            vec![("content-type".to_string(), "application/json".to_string())],
+            bytes::Bytes::from(body),
+            &candidates,
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status, 200);
+    let resp_body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(resp_body["model"], "text/llama-70b");
 }

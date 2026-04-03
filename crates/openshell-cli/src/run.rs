@@ -22,14 +22,15 @@ use openshell_bootstrap::{
     resolve_ssh_hostname, save_active_gateway, save_last_sandbox, store_gateway_metadata,
 };
 use openshell_core::proto::{
-    ApproveAllDraftChunksRequest, ApproveDraftChunkRequest, ClearDraftChunksRequest,
-    CreateProviderRequest, CreateSandboxRequest, DeleteProviderRequest, DeleteSandboxRequest,
-    ExecSandboxRequest, GetClusterInferenceRequest, GetDraftHistoryRequest, GetDraftPolicyRequest,
-    GetGatewayConfigRequest, GetProviderRequest, GetSandboxConfigRequest, GetSandboxLogsRequest,
-    GetSandboxPolicyStatusRequest, GetSandboxRequest, HealthRequest, ListProvidersRequest,
-    ListSandboxPoliciesRequest, ListSandboxesRequest, PolicyStatus, Provider,
-    RejectDraftChunkRequest, Sandbox, SandboxPhase, SandboxPolicy, SandboxSpec, SandboxTemplate,
-    SetClusterInferenceRequest, SettingScope, SettingValue, UpdateConfigRequest,
+    AddInferenceModelRequest, ApproveAllDraftChunksRequest, ApproveDraftChunkRequest,
+    ClearDraftChunksRequest, CreateProviderRequest, CreateSandboxRequest, DeleteProviderRequest,
+    DeleteSandboxRequest, ExecSandboxRequest, GetClusterInferenceRequest,
+    GetDraftHistoryRequest, GetDraftPolicyRequest, GetGatewayConfigRequest, GetProviderRequest,
+    GetSandboxConfigRequest, GetSandboxLogsRequest, GetSandboxPolicyStatusRequest,
+    GetSandboxRequest, HealthRequest, ListProvidersRequest, ListSandboxPoliciesRequest,
+    ListSandboxesRequest, PolicyStatus, Provider, RejectDraftChunkRequest,
+    RemoveInferenceModelRequest, Sandbox, SandboxPhase, SandboxPolicy, SandboxSpec,
+    SandboxTemplate, SetClusterInferenceRequest, SettingScope, SettingValue, UpdateConfigRequest,
     UpdateProviderRequest, WatchSandboxRequest, exec_sandbox_event, setting_value,
 };
 use openshell_core::settings::{self, SettingValueKind};
@@ -3768,6 +3769,20 @@ pub async fn gateway_inference_get(
         println!("  {} {}", "Model:".dimmed(), configured.model_id);
         println!("  {} {}", "Version:".dimmed(), configured.version);
         print_timeout(configured.timeout_secs);
+        if !configured.additional_models.is_empty() {
+            println!("  {}", "Additional models:".dimmed());
+            for m in &configured.additional_models {
+                let timeout = if m.timeout_secs == 0 {
+                    "60s (default)".to_string()
+                } else {
+                    format!("{}s", m.timeout_secs)
+                };
+                println!(
+                    "    - {} (provider: {}, timeout: {})",
+                    m.model_id, m.provider_name, timeout
+                );
+            }
+        }
     } else {
         // Show both routes by default.
         print_inference_route(&mut client, "Gateway inference", "").await;
@@ -3796,6 +3811,20 @@ async fn print_inference_route(
             println!("  {} {}", "Model:".dimmed(), configured.model_id);
             println!("  {} {}", "Version:".dimmed(), configured.version);
             print_timeout(configured.timeout_secs);
+            if !configured.additional_models.is_empty() {
+                println!("  {}", "Additional models:".dimmed());
+                for m in &configured.additional_models {
+                    let timeout = if m.timeout_secs == 0 {
+                        "60s (default)".to_string()
+                    } else {
+                        format!("{}s", m.timeout_secs)
+                    };
+                    println!(
+                        "    - {} (provider: {}, timeout: {})",
+                        m.model_id, m.provider_name, timeout
+                    );
+                }
+            }
         }
         Err(e) if e.code() == Code::NotFound => {
             println!("{}", format!("{label}:").cyan().bold());
@@ -3816,6 +3845,82 @@ fn print_timeout(timeout_secs: u64) {
     } else {
         println!("  {} {}s", "Timeout:".dimmed(), timeout_secs);
     }
+}
+
+pub async fn gateway_inference_add_model(
+    server: &str,
+    provider_name: &str,
+    model_id: &str,
+    route_name: &str,
+    no_verify: bool,
+    timeout_secs: u64,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let mut client = grpc_inference_client(server, tls).await?;
+    let response = client
+        .add_inference_model(AddInferenceModelRequest {
+            provider_name: provider_name.to_string(),
+            model_id: model_id.to_string(),
+            route_name: route_name.to_string(),
+            no_verify,
+            timeout_secs,
+        })
+        .await
+        .map_err(format_inference_status)?;
+
+    let result = response.into_inner();
+    println!(
+        "{} Added model {} (provider: {}) to route {}",
+        "✓".green().bold(),
+        result.model_id,
+        result.provider_name,
+        result.route_name,
+    );
+    println!(
+        "  {} {}",
+        "Total models:".dimmed(),
+        result.total_models
+    );
+    Ok(())
+}
+
+pub async fn gateway_inference_remove_model(
+    server: &str,
+    model_id: &str,
+    route_name: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let mut client = grpc_inference_client(server, tls).await?;
+    let response = client
+        .remove_inference_model(RemoveInferenceModelRequest {
+            model_id: model_id.to_string(),
+            route_name: route_name.to_string(),
+        })
+        .await
+        .map_err(format_inference_status)?;
+
+    let result = response.into_inner();
+    if result.removed {
+        println!(
+            "{} Removed model {} from route {}",
+            "✓".green().bold(),
+            model_id,
+            result.route_name,
+        );
+        println!(
+            "  {} {}",
+            "Remaining models:".dimmed(),
+            result.total_models
+        );
+    } else {
+        println!(
+            "{} Model {} not found on route {}",
+            "!".yellow(),
+            model_id,
+            result.route_name,
+        );
+    }
+    Ok(())
 }
 
 fn format_inference_status(status: Status) -> miette::Report {

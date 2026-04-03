@@ -24,6 +24,32 @@ service Inference {
   rpc GetClusterInference(GetClusterInferenceRequest)
       returns (GetClusterInferenceResponse);
 
+  // Add an additional model to a cluster inference route.
+  //
+  // The primary model is set via SetClusterInference; this RPC appends
+  // extra models that are served through the same `inference.local`
+  // endpoint and selected by the `model` field in client requests.
+  rpc AddInferenceModel(AddInferenceModelRequest)
+      returns (AddInferenceModelResponse);
+
+  // Remove an additional model from a cluster inference route.
+  rpc RemoveInferenceModel(RemoveInferenceModelRequest)
+      returns (RemoveInferenceModelResponse);
+
+}
+
+// A single model entry for multi-model inference routing.
+//
+// Each entry maps to a separate resolved route in the inference bundle,
+// allowing the sandbox router to select among multiple models based on
+// the `model` field in the client request body.
+message InferenceModelEntry {
+  // Provider record name backing this model.
+  string provider_name = 1;
+  // Model identifier sent to the backend.
+  string model_id = 2;
+  // Per-model request timeout in seconds. 0 means use default (60s).
+  uint64 timeout_secs = 3;
 }
 
 // Persisted cluster inference configuration.
@@ -37,6 +63,10 @@ message ClusterInferenceConfig {
   string model_id = 2;
   // Per-route request timeout in seconds. 0 means use default (60s).
   uint64 timeout_secs = 3;
+  // Additional models served through the same route name.
+  // Each entry is expanded into a separate ResolvedRoute in the bundle,
+  // enabling model-based route selection at the sandbox level.
+  repeated InferenceModelEntry additional_models = 4;
 }
 
 // Storage envelope for the managed cluster inference route.
@@ -99,6 +129,8 @@ message GetClusterInferenceResponse {
   string route_name = 4;
   // Per-route request timeout in seconds. 0 means default (60s).
   uint64 timeout_secs = 5;
+  // Additional models configured on this route.
+  repeated InferenceModelEntry additional_models = 6;
 }
 
 message GetInferenceBundleRequest {}
@@ -121,4 +153,40 @@ message GetInferenceBundleResponse {
   string revision = 2;
   // Timestamp (epoch ms) when this bundle was generated.
   int64 generated_at_ms = 3;
+}
+
+message AddInferenceModelRequest {
+  // Provider record name to use for credentials + endpoint mapping.
+  string provider_name = 1;
+  // Model identifier for this additional model.
+  string model_id = 2;
+  // Route name to target. Empty string defaults to "inference.local".
+  string route_name = 3;
+  // Skip synchronous endpoint validation before persistence.
+  bool no_verify = 4;
+  // Per-model request timeout in seconds. 0 means use default (60s).
+  uint64 timeout_secs = 5;
+}
+
+message AddInferenceModelResponse {
+  string provider_name = 1;
+  string model_id = 2;
+  string route_name = 3;
+  // Total number of models on this route (primary + additional).
+  uint32 total_models = 4;
+}
+
+message RemoveInferenceModelRequest {
+  // Model identifier to remove.
+  string model_id = 1;
+  // Route name to target. Empty string defaults to "inference.local".
+  string route_name = 2;
+}
+
+message RemoveInferenceModelResponse {
+  // Whether the model was found and removed.
+  bool removed = 1;
+  string route_name = 2;
+  // Total number of models remaining on this route.
+  uint32 total_models = 3;
 }

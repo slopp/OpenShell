@@ -288,6 +288,8 @@ const INFERENCE_EXAMPLES: &str = "\x1b[1mEXAMPLES\x1b[0m
   $ openshell inference set --provider openai --model gpt-4
   $ openshell inference get
   $ openshell inference update --model gpt-4-turbo
+  $ openshell inference add --provider nvidia --model nvidia/nemotron-omni
+  $ openshell inference remove --model nvidia/nemotron-omni
 ";
 
 const DOCTOR_HELP: &str = "\x1b[1mALIAS\x1b[0m
@@ -978,6 +980,46 @@ enum InferenceCommands {
     Get {
         /// Show the system inference route instead of the user-facing route.
         /// When omitted, both routes are displayed.
+        #[arg(long)]
+        system: bool,
+    },
+
+    /// Add an additional model to the inference route.
+    ///
+    /// The primary model is set with `inference set`. This command adds extra
+    /// models that can be selected by the `model` field in client requests,
+    /// enabling multi-model routing through a single `inference.local` endpoint.
+    #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
+    Add {
+        /// Provider name for this model.
+        #[arg(long, add = ArgValueCompleter::new(completers::complete_provider_names))]
+        provider: String,
+
+        /// Model identifier.
+        #[arg(long)]
+        model: String,
+
+        /// Target the system inference route.
+        #[arg(long)]
+        system: bool,
+
+        /// Skip endpoint verification.
+        #[arg(long)]
+        no_verify: bool,
+
+        /// Request timeout in seconds for this model (0 = default 60s).
+        #[arg(long, default_value_t = 0)]
+        timeout: u64,
+    },
+
+    /// Remove an additional model from the inference route.
+    #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
+    Remove {
+        /// Model identifier to remove.
+        #[arg(long)]
+        model: String,
+
+        /// Target the system inference route.
         #[arg(long)]
         system: bool,
     },
@@ -2119,6 +2161,24 @@ async fn main() -> Result<()> {
                 InferenceCommands::Get { system } => {
                     let route_name = if system { Some("sandbox-system") } else { None };
                     run::gateway_inference_get(endpoint, route_name, &tls).await?;
+                }
+                InferenceCommands::Add {
+                    provider,
+                    model,
+                    system,
+                    no_verify,
+                    timeout,
+                } => {
+                    let route_name = if system { "sandbox-system" } else { "" };
+                    run::gateway_inference_add_model(
+                        endpoint, &provider, &model, route_name, no_verify, timeout, &tls,
+                    )
+                    .await?;
+                }
+                InferenceCommands::Remove { model, system } => {
+                    let route_name = if system { "sandbox-system" } else { "" };
+                    run::gateway_inference_remove_model(endpoint, &model, route_name, &tls)
+                        .await?;
                 }
             }
         }

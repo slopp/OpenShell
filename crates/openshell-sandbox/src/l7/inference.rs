@@ -194,9 +194,10 @@ pub fn try_parse_http_request(buf: &[u8]) -> ParseResult {
     )
 }
 
-/// Maximum decoded body size from chunked transfer encoding (10 MiB).
-/// Matches the caller's `MAX_INFERENCE_BUF` limit.
-const MAX_CHUNKED_BODY: usize = 10 * 1024 * 1024;
+/// Maximum decoded body size from chunked transfer encoding (50 MiB).
+/// Matches the caller's `MAX_INFERENCE_BUF` limit. Increased to support
+/// VLM payloads with base64-encoded images.
+const MAX_CHUNKED_BODY: usize = 50 * 1024 * 1024;
 
 /// Maximum number of chunks to process.  Normal HTTP clients send the body
 /// in a handful of large chunks; thousands of tiny chunks indicate abuse.

@@ -21,8 +21,9 @@ sequenceDiagram
     Agent->>Proxy: CONNECT inference.local:443
     Proxy->>Proxy: TLS terminate (MITM)
     Proxy->>Proxy: Parse HTTP, detect pattern
-    Proxy->>Router: proxy_with_candidates()
-    Router->>Router: Select route by protocol
+    Proxy->>Proxy: Extract model hint from body
+    Proxy->>Router: proxy_with_candidates(model_hint)
+    Router->>Router: Select route (model match → protocol fallback)
     Router->>Router: Rewrite auth + model
     Router->>Backend: HTTPS request
     Backend->>Router: Response headers + body stream
@@ -119,7 +120,7 @@ When a `CONNECT inference.local:443` arrives:
 3. Raw HTTP requests are parsed from the TLS tunnel using `try_parse_http_request()` (supports Content-Length and chunked transfer encoding).
 4. Each parsed request is passed to `route_inference_request()`.
 5. The tunnel supports HTTP keep-alive: multiple requests can be processed sequentially.
-6. Buffer starts at 64 KiB (`INITIAL_INFERENCE_BUF`) and grows up to 10 MiB (`MAX_INFERENCE_BUF`). Requests exceeding the max get `413 Payload Too Large`.
+6. Buffer starts at 64 KiB (`INITIAL_INFERENCE_BUF`) and grows up to 50 MiB (`MAX_INFERENCE_BUF`). Requests exceeding the max get `413 Payload Too Large`. The 50 MiB limit accommodates VLM (vision language model) payloads where base64-encoded images are embedded in the JSON request body.
 
 ### Request classification
 
@@ -161,7 +162,12 @@ Files:
 
 ### Route selection
 
-`proxy_with_candidates()` finds the first route whose `protocols` list contains the detected source protocol (normalized to lowercase). If no route matches, returns `RouterError::NoCompatibleRoute`.
+`proxy_with_candidates()` uses a two-phase selection algorithm:
+
+1. **Model-hint match**: When a `model_hint` is provided (extracted from the `model` field in the client request body), the router first looks for a route whose configured `model` matches the hint AND whose `protocols` include the detected source protocol.
+2. **Protocol fallback**: If no model match is found (or no hint was given), falls back to the first route whose `protocols` list contains the source protocol.
+
+This two-phase approach enables multi-model routing (e.g., routing text requests to a text LLM and vision requests to a VLM) while preserving backward compatibility with single-route configurations.
 
 ### Request rewriting
 
@@ -170,7 +176,7 @@ Files:
 1. **Auth injection**: Uses the route's `AuthHeader` -- either `Authorization: Bearer <key>` or a custom header (e.g. `x-api-key: <key>` for Anthropic).
 2. **Header stripping**: Removes `authorization`, `x-api-key`, `host`, and any header names that will be set from route defaults.
 3. **Default headers**: Applies route-level default headers (e.g. `anthropic-version: 2023-06-01`) unless the client already sent them.
-4. **Model rewrite**: Parses the request body as JSON and replaces the `model` field with the route's configured model. Non-JSON bodies are forwarded unchanged.
+4. **Model rewrite**: Parses the request body as JSON and replaces the `model` field with the route's configured model. This ensures the backend receives the correct model identifier regardless of what the client sent (important for multi-model routing where the client's model field is used for route selection, then rewritten to the backend's expected identifier). Non-JSON bodies are forwarded unchanged.
 5. **URL construction**: `build_backend_url()` appends the request path to the route endpoint. If the endpoint already ends with `/v1` and the request path starts with `/v1/`, the duplicate prefix is deduplicated.
 
 ### Header sanitization
@@ -254,7 +260,37 @@ Validation at load time requires either `api_key` or `api_key_env` to resolve, a
 | `401` | Upstream returned unauthorized |
 | `502` | Upstream protocol error or internal router error |
 | `503` | Upstream unavailable (timeout or connection failure) |
-| `413` | Request body exceeds 10 MiB buffer limit |
+| `413` | Request body exceeds 50 MiB buffer limit |
+
+## Multi-Model Routing
+
+A single `inference.local` endpoint can serve multiple models, enabling use cases like routing text requests to a text LLM and vision requests to a VLM through the same controlled channel.
+
+### Configuration
+
+The primary model is set with `openshell inference set`. Additional models are added with `openshell inference add`:
+
+```bash
+# Set the primary text model
+openshell inference set --provider nvidia --model nvidia/nemotron-3-super-120b
+
+# Add a vision model through the same provider (or a different one)
+openshell inference add --provider nvidia --model nvidia/nemotron-3-nano-omni-30b
+
+# Remove an additional model
+openshell inference remove --model nvidia/nemotron-3-nano-omni-30b
+```
+
+### How it works
+
+1. **Storage**: Additional models are stored as `InferenceModelEntry` entries in the `ClusterInferenceConfig.additional_models` repeated field on the managed route.
+2. **Bundle expansion**: At bundle resolution time, each additional model entry is resolved independently from its provider and expanded into a separate `ResolvedRoute` in the `GetInferenceBundleResponse`. All routes share the same name (`inference.local`) but have different `model_id` values.
+3. **Route selection**: The sandbox proxy extracts the `model` field from the client request body and passes it as a `model_hint` to the router's `select_route()` function. The router tries to match by model first, then falls back to protocol-based selection.
+4. **Model rewrite**: After route selection, the `model` field in the request body is rewritten to the route's configured model, ensuring the backend receives the exact identifier it expects.
+
+### Backward compatibility
+
+Single-model configurations work exactly as before. When no `model_hint` matches (or no additional models are configured), the router selects the first protocol-compatible route -- which is always the primary model.
 
 ## System Inference Route
 
@@ -299,11 +335,13 @@ The system route is stored as a separate `InferenceRoute` record in the gateway 
 
 Cluster inference commands:
 
-- `openshell inference set --provider <name> --model <id> [--timeout <secs>]` -- configures user-facing cluster inference
+- `openshell inference set --provider <name> --model <id> [--timeout <secs>]` -- configures user-facing cluster inference (primary model)
 - `openshell inference set --system --provider <name> --model <id> [--timeout <secs>]` -- configures system inference
 - `openshell inference update [--provider <name>] [--model <id>] [--timeout <secs>]` -- updates individual fields without resetting others
-- `openshell inference get` -- displays both user and system inference configuration
+- `openshell inference get` -- displays both user and system inference configuration (including additional models)
 - `openshell inference get --system` -- displays only the system inference configuration
+- `openshell inference add --provider <name> --model <id> [--timeout <secs>]` -- adds an additional model to the user-facing route for multi-model routing
+- `openshell inference remove --model <id>` -- removes an additional model from the user-facing route
 
 The `--provider` flag references a provider record name (not a provider type). The provider must already exist in the cluster and have a supported inference type (`openai`, `anthropic`, or `nvidia`).
 

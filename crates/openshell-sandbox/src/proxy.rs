@@ -111,7 +111,7 @@ impl InferenceContext {
     ) -> Result<openshell_router::ProxyResponse, openshell_router::RouterError> {
         let routes = self.system_routes.read().await;
         self.router
-            .proxy_with_candidates(protocol, method, path, headers, body, &routes)
+            .proxy_with_candidates(protocol, method, path, headers, body, &routes, None)
             .await
     }
 }
@@ -864,8 +864,12 @@ fn evaluate_opa_tcp(
     }
 }
 
-/// Maximum buffer size for inference request parsing (10 MiB).
-const MAX_INFERENCE_BUF: usize = 10 * 1024 * 1024;
+/// Maximum buffer size for inference request parsing (50 MiB).
+///
+/// Increased from 10 MiB to support VLM (vision language model) payloads
+/// where base64-encoded images are embedded in the JSON request body.
+/// A typical high-resolution image can be 5-15 MiB base64-encoded.
+const MAX_INFERENCE_BUF: usize = 50 * 1024 * 1024;
 
 /// Initial buffer size for inference request parsing (64 KiB).
 const INITIAL_INFERENCE_BUF: usize = 65536;
@@ -1026,6 +1030,10 @@ async fn route_inference_request(
             return Ok(true);
         }
 
+        // Extract the model field from the request body for multi-model routing.
+        // When multiple models are configured, this selects the correct backend.
+        let model_hint = extract_model_hint(&request.body);
+
         match ctx
             .router
             .proxy_with_candidates_streaming(
@@ -1035,6 +1043,7 @@ async fn route_inference_request(
                 filtered_headers,
                 bytes::Bytes::from(request.body.clone()),
                 &routes,
+                model_hint.as_deref(),
             )
             .await
         {
@@ -1117,6 +1126,17 @@ async fn route_inference_request(
         write_all(tls_client, &response).await?;
         Ok(false)
     }
+}
+
+/// Extract the `model` field from a JSON request body, if present.
+///
+/// This is used for multi-model routing: when multiple models are configured
+/// on `inference.local`, the model field in the client request selects which
+/// backend route to use. Returns `None` for non-JSON bodies or when the
+/// model field is absent.
+fn extract_model_hint(body: &[u8]) -> Option<String> {
+    let json: serde_json::Value = serde_json::from_slice(body).ok()?;
+    json.get("model")?.as_str().map(|s| s.to_string())
 }
 
 /// Map router errors to HTTP status codes and sanitized messages.
@@ -2969,5 +2989,39 @@ mod tests {
     fn test_implicit_allowed_ips_returns_empty_for_wildcard() {
         let result = implicit_allowed_ips_for_ip_host("*.example.com");
         assert!(result.is_empty());
+    }
+
+    // -- extract_model_hint --
+
+    #[test]
+    fn extract_model_hint_from_valid_json() {
+        let body = br#"{"model": "nvidia/nemotron-3-nano-omni-30b", "messages": []}"#;
+        assert_eq!(
+            extract_model_hint(body),
+            Some("nvidia/nemotron-3-nano-omni-30b".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_model_hint_missing_model_field() {
+        let body = br#"{"messages": [{"role": "user", "content": "hello"}]}"#;
+        assert_eq!(extract_model_hint(body), None);
+    }
+
+    #[test]
+    fn extract_model_hint_non_json_body() {
+        let body = b"not json at all";
+        assert_eq!(extract_model_hint(body), None);
+    }
+
+    #[test]
+    fn extract_model_hint_empty_body() {
+        assert_eq!(extract_model_hint(b""), None);
+    }
+
+    #[test]
+    fn extract_model_hint_model_is_not_string() {
+        let body = br#"{"model": 42, "messages": []}"#;
+        assert_eq!(extract_model_hint(body), None);
     }
 }
