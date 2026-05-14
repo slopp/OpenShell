@@ -149,6 +149,36 @@ struct RunArgs {
     #[arg(long, env = "OPENSHELL_HOST_GATEWAY_IP")]
     host_gateway_ip: Option<String>,
 
+    /// Require a verified signed policy bundle on the host and reject mutable
+    /// policy updates while the gateway is running.
+    #[arg(long, env = "OPENSHELL_SIGNED_POLICY_REQUIRED", default_value_t = false)]
+    signed_policy_required: bool,
+
+    /// Directory containing the signed policy bundle consumed in
+    /// signed-policy-required mode.
+    #[arg(long, env = "OPENSHELL_SIGNED_POLICY_BUNDLE_DIR")]
+    signed_policy_bundle_dir: Option<PathBuf>,
+
+    /// External verifier command used to validate the signed bundle.
+    #[arg(long, env = "OPENSHELL_SIGNED_POLICY_VERIFIER")]
+    signed_policy_verifier: Option<PathBuf>,
+
+    /// Trusted public key file passed to the external verifier.
+    #[arg(long, env = "OPENSHELL_SIGNED_POLICY_TRUSTED_KEY")]
+    signed_policy_trusted_key: Option<PathBuf>,
+
+    /// Expected subject bound to the signed bundle.
+    #[arg(long, env = "OPENSHELL_SIGNED_POLICY_SUBJECT")]
+    signed_policy_subject: Option<String>,
+
+    /// State directory used by the verifier for rollback prevention.
+    #[arg(long, env = "OPENSHELL_SIGNED_POLICY_STATE_DIR")]
+    signed_policy_state_dir: Option<PathBuf>,
+
+    /// Optional revocation file passed to the verifier.
+    #[arg(long, env = "OPENSHELL_SIGNED_POLICY_REVOCATION_FILE")]
+    signed_policy_revocation_file: Option<PathBuf>,
+
     /// Working directory for VM driver sandbox state.
     #[arg(
         long,
@@ -438,6 +468,46 @@ async fn run_from_args(args: RunArgs) -> Result<()> {
 
     if let Some(ip) = args.host_gateway_ip {
         config = config.with_host_gateway_ip(ip);
+    }
+
+    if args.signed_policy_required {
+        let bundle_dir = args.signed_policy_bundle_dir.ok_or_else(|| {
+            miette::miette!(
+                "--signed-policy-bundle-dir is required when --signed-policy-required is enabled"
+            )
+        })?;
+        let verifier = args.signed_policy_verifier.ok_or_else(|| {
+            miette::miette!(
+                "--signed-policy-verifier is required when --signed-policy-required is enabled"
+            )
+        })?;
+        let trusted_key = args.signed_policy_trusted_key.ok_or_else(|| {
+            miette::miette!(
+                "--signed-policy-trusted-key is required when --signed-policy-required is enabled"
+            )
+        })?;
+        let subject = args.signed_policy_subject.ok_or_else(|| {
+            miette::miette!(
+                "--signed-policy-subject is required when --signed-policy-required is enabled"
+            )
+        })?;
+        let state_dir = args.signed_policy_state_dir.ok_or_else(|| {
+            miette::miette!(
+                "--signed-policy-state-dir is required when --signed-policy-required is enabled"
+            )
+        })?;
+
+        config = config
+            .with_signed_policy_required(true)
+            .with_signed_policy_bundle_dir(bundle_dir)
+            .with_signed_policy_verifier(verifier)
+            .with_signed_policy_trusted_key(trusted_key)
+            .with_signed_policy_subject(subject)
+            .with_signed_policy_state_dir(state_dir);
+
+        if let Some(revocation_file) = args.signed_policy_revocation_file {
+            config = config.with_signed_policy_revocation_file(revocation_file);
+        }
     }
 
     if let Some(issuer) = args.oidc_issuer {

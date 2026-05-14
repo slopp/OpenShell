@@ -48,9 +48,13 @@ use openshell_policy::{
 };
 use openshell_providers::{get_default_profile, normalize_provider_type};
 use prost::Message;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
 use tracing::{debug, info, warn};
@@ -75,6 +79,130 @@ const POLICY_SETTING_KEY: &str = "policy";
 const GLOBAL_POLICY_SANDBOX_ID: &str = "__global__";
 /// Maximum number of optimistic retry attempts for policy version conflicts.
 const MERGE_RETRY_LIMIT: usize = 5;
+
+#[derive(Debug, Deserialize)]
+struct SignedPolicyVerifierOutput {
+    ok: bool,
+    policy_path: String,
+    policy_sha256: String,
+    sequence: u32,
+}
+
+fn signed_policy_mode_enabled(state: &ServerState) -> bool {
+    state.config.signed_policy_required
+}
+
+fn reject_signed_policy_mutation(state: &ServerState, action: &str) -> Result<(), Status> {
+    if signed_policy_mode_enabled(state) {
+        return Err(Status::failed_precondition(format!(
+            "signed policy mode is enabled; {action} is not allowed"
+        )));
+    }
+    Ok(())
+}
+
+fn signed_policy_bundle_dir(state: &ServerState) -> Result<&PathBuf, Status> {
+    state
+        .config
+        .signed_policy_bundle_dir
+        .as_ref()
+        .ok_or_else(|| Status::failed_precondition("signed policy bundle dir is not configured"))
+}
+
+fn verify_signed_policy_bundle(state: &ServerState) -> Result<SignedPolicyVerifierOutput, Status> {
+    let verifier = state
+        .config
+        .signed_policy_verifier
+        .as_ref()
+        .ok_or_else(|| Status::failed_precondition("signed policy verifier is not configured"))?;
+    let trusted_key = state
+        .config
+        .signed_policy_trusted_key
+        .as_ref()
+        .ok_or_else(|| Status::failed_precondition("signed policy trusted key is not configured"))?;
+    let state_dir = state
+        .config
+        .signed_policy_state_dir
+        .as_ref()
+        .ok_or_else(|| Status::failed_precondition("signed policy state dir is not configured"))?;
+    if state.config.signed_policy_subject.trim().is_empty() {
+        return Err(Status::failed_precondition(
+            "signed policy subject is not configured",
+        ));
+    }
+
+    let mut command = Command::new(verifier);
+    command
+        .arg("--bundle-dir")
+        .arg(signed_policy_bundle_dir(state)?)
+        .arg("--trusted-key")
+        .arg(trusted_key)
+        .arg("--subject")
+        .arg(&state.config.signed_policy_subject)
+        .arg("--state-dir")
+        .arg(state_dir);
+    if let Some(revocation_file) = state.config.signed_policy_revocation_file.as_ref() {
+        command.arg("--revocation-file").arg(revocation_file);
+    }
+
+    let output = command
+        .output()
+        .map_err(|e| Status::internal(format!("signed policy verifier failed to start: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(Status::failed_precondition(format!(
+            "signed policy verification failed: {}",
+            stderr.trim()
+        )));
+    }
+
+    let stdout = String::from_utf8(output.stdout).map_err(|e| {
+        Status::internal(format!(
+            "signed policy verifier emitted invalid UTF-8: {e}"
+        ))
+    })?;
+    let result: SignedPolicyVerifierOutput = serde_json::from_str(&stdout).map_err(|e| {
+        Status::internal(format!(
+            "failed to parse signed policy verifier output: {e}"
+        ))
+    })?;
+    if !result.ok {
+        return Err(Status::failed_precondition(
+            "signed policy verifier reported failure",
+        ));
+    }
+    Ok(result)
+}
+
+fn load_verified_signed_policy(
+    state: &ServerState,
+) -> Result<(ProtoSandboxPolicy, u32, String), Status> {
+    let verified = verify_signed_policy_bundle(state)?;
+    let policy_yaml = fs::read_to_string(&verified.policy_path)
+        .map_err(|e| Status::internal(format!("failed to read verified policy: {e}")))?;
+    let policy = openshell_policy::parse_sandbox_policy(&policy_yaml)
+        .map_err(|e| Status::failed_precondition(format!("verified policy is invalid YAML: {e}")))?;
+    validate_policy_safety(&policy)?;
+    Ok((policy, verified.sequence, verified.policy_sha256))
+}
+
+fn signed_policy_revision(
+    policy: ProtoSandboxPolicy,
+    version: u32,
+    policy_hash: String,
+    include_policy: bool,
+) -> SandboxPolicyRevision {
+    SandboxPolicyRevision {
+        version,
+        policy_hash,
+        status: PolicyStatus::Loaded.into(),
+        load_error: String::new(),
+        created_at_ms: 0,
+        loaded_at_ms: 0,
+        policy: include_policy.then_some(policy),
+    }
+}
 
 fn emit_gateway_policy_audit_log(
     sandbox_id: &str,
@@ -315,7 +443,7 @@ fn truncate_for_log(input: &str, max_chars: usize) -> String {
 }
 
 fn is_sandbox_secret_authenticated<T>(request: &Request<T>) -> bool {
-    oidc::is_sandbox_secret_authenticated(request.metadata())
+    oidc::is_sandbox_caller(request.metadata())
 }
 
 /// Sandbox-secret-authenticated callers may only perform sandbox-scoped policy
@@ -365,6 +493,29 @@ pub(super) async fn handle_get_sandbox_config(
         .as_ref()
         .map(|spec| spec.providers.clone())
         .unwrap_or_default();
+
+    let global_settings = load_global_settings(state.store.as_ref()).await?;
+    let sandbox_settings =
+        load_sandbox_settings(state.store.as_ref(), sandbox.object_name()).await?;
+
+    if signed_policy_mode_enabled(state) {
+        let (policy, version, policy_hash) = load_verified_signed_policy(state)?;
+        let settings = merge_effective_settings(&global_settings, &sandbox_settings)?;
+        let config_revision =
+            compute_config_revision(Some(&policy), &settings, PolicySource::Global);
+        let provider_env_revision =
+            compute_provider_env_revision(state.store.as_ref(), &sandbox_provider_names).await?;
+        return Ok(Response::new(GetSandboxConfigResponse {
+            policy: Some(policy),
+            version,
+            policy_hash,
+            settings,
+            config_revision,
+            policy_source: PolicySource::Global.into(),
+            global_policy_version: version,
+            provider_env_revision,
+        }));
+    }
 
     // Try to get the latest policy from the policy history table.
     let latest = state
@@ -439,9 +590,6 @@ pub(super) async fn handle_get_sandbox_config(
         }
     };
 
-    let global_settings = load_global_settings(state.store.as_ref()).await?;
-    let sandbox_settings =
-        load_sandbox_settings(state.store.as_ref(), sandbox.object_name()).await?;
     let providers_v2_enabled =
         bool_setting_enabled(&global_settings, settings::PROVIDERS_V2_ENABLED_KEY)?;
 
@@ -673,6 +821,13 @@ pub(super) async fn handle_update_config(
     if mutation_count == 0 {
         return Err(Status::invalid_argument(
             "one of policy, setting_key, or merge_operations must be provided",
+        ));
+    }
+
+    if signed_policy_mode_enabled(state) && (has_policy || has_merge_ops || key == POLICY_SETTING_KEY)
+    {
+        return Err(Status::failed_precondition(
+            "signed policy mode is enabled; mutable policy updates are rejected by the gateway",
         ));
     }
 
@@ -1095,6 +1250,14 @@ pub(super) async fn handle_get_sandbox_policy_status(
 ) -> Result<Response<GetSandboxPolicyStatusResponse>, Status> {
     let req = request.into_inner();
 
+    if req.global && signed_policy_mode_enabled(state) {
+        let (policy, version, policy_hash) = load_verified_signed_policy(state)?;
+        return Ok(Response::new(GetSandboxPolicyStatusResponse {
+            revision: Some(signed_policy_revision(policy, version, policy_hash, true)),
+            active_version: 0,
+        }));
+    }
+
     let (policy_id, active_version) = if req.global {
         (GLOBAL_POLICY_SANDBOX_ID.to_string(), 0_u32)
     } else {
@@ -1145,6 +1308,13 @@ pub(super) async fn handle_list_sandbox_policies(
     request: Request<ListSandboxPoliciesRequest>,
 ) -> Result<Response<ListSandboxPoliciesResponse>, Status> {
     let req = request.into_inner();
+
+    if req.global && signed_policy_mode_enabled(state) {
+        let (policy, version, policy_hash) = load_verified_signed_policy(state)?;
+        return Ok(Response::new(ListSandboxPoliciesResponse {
+            revisions: vec![signed_policy_revision(policy, version, policy_hash, false)],
+        }));
+    }
 
     let policy_id = if req.global {
         GLOBAL_POLICY_SANDBOX_ID.to_string()
@@ -1335,6 +1505,7 @@ pub(super) async fn handle_submit_policy_analysis(
     state: &Arc<ServerState>,
     request: Request<SubmitPolicyAnalysisRequest>,
 ) -> Result<Response<SubmitPolicyAnalysisResponse>, Status> {
+    reject_signed_policy_mutation(state, "draft policy analysis submission")?;
     let req = request.into_inner();
     if req.name.is_empty() {
         return Err(Status::invalid_argument("name is required"));
@@ -1520,6 +1691,7 @@ pub(super) async fn handle_approve_draft_chunk(
     state: &Arc<ServerState>,
     request: Request<ApproveDraftChunkRequest>,
 ) -> Result<Response<ApproveDraftChunkResponse>, Status> {
+    reject_signed_policy_mutation(state, "draft chunk approval")?;
     let req = request.into_inner();
     if req.name.is_empty() {
         return Err(Status::invalid_argument("name is required"));
@@ -1607,6 +1779,7 @@ pub(super) async fn handle_reject_draft_chunk(
     state: &Arc<ServerState>,
     request: Request<RejectDraftChunkRequest>,
 ) -> Result<Response<RejectDraftChunkResponse>, Status> {
+    reject_signed_policy_mutation(state, "draft chunk rejection")?;
     let req = request.into_inner();
     if req.name.is_empty() {
         return Err(Status::invalid_argument("name is required"));
@@ -1691,6 +1864,7 @@ pub(super) async fn handle_approve_all_draft_chunks(
     state: &Arc<ServerState>,
     request: Request<ApproveAllDraftChunksRequest>,
 ) -> Result<Response<ApproveAllDraftChunksResponse>, Status> {
+    reject_signed_policy_mutation(state, "bulk draft chunk approval")?;
     let req = request.into_inner();
     if req.name.is_empty() {
         return Err(Status::invalid_argument("name is required"));
@@ -1807,6 +1981,7 @@ pub(super) async fn handle_edit_draft_chunk(
     state: &Arc<ServerState>,
     request: Request<EditDraftChunkRequest>,
 ) -> Result<Response<EditDraftChunkResponse>, Status> {
+    reject_signed_policy_mutation(state, "draft chunk edit")?;
     let req = request.into_inner();
     if req.name.is_empty() {
         return Err(Status::invalid_argument("name is required"));
@@ -1860,6 +2035,7 @@ pub(super) async fn handle_undo_draft_chunk(
     state: &Arc<ServerState>,
     request: Request<UndoDraftChunkRequest>,
 ) -> Result<Response<UndoDraftChunkResponse>, Status> {
+    reject_signed_policy_mutation(state, "draft chunk undo")?;
     let req = request.into_inner();
     if req.name.is_empty() {
         return Err(Status::invalid_argument("name is required"));
@@ -1943,6 +2119,7 @@ pub(super) async fn handle_clear_draft_chunks(
     state: &Arc<ServerState>,
     request: Request<ClearDraftChunksRequest>,
 ) -> Result<Response<ClearDraftChunksResponse>, Status> {
+    reject_signed_policy_mutation(state, "draft chunk clear")?;
     let req = request.into_inner();
     if req.name.is_empty() {
         return Err(Status::invalid_argument("name is required"));

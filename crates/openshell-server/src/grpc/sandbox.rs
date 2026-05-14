@@ -90,6 +90,11 @@ pub(super) async fn handle_create_sandbox(
     // Ensure process identity defaults to "sandbox" when missing or
     // empty, then validate policy safety before persisting.
     if let Some(ref mut policy) = spec.policy {
+        if state.config.signed_policy_required {
+            return Err(Status::failed_precondition(
+                "signed policy mode is enabled; omit sandbox policy and rely on the verified host bundle",
+            ));
+        }
         openshell_policy::ensure_sandbox_process_identity(policy);
         validate_policy_safety(policy)?;
     }

@@ -308,6 +308,36 @@ pub struct Config {
     /// Browser-facing sandbox service routing configuration.
     #[serde(default)]
     pub service_routing: ServiceRoutingConfig,
+
+    /// When true, the gateway serves policy only from a host-managed signed
+    /// bundle verified at runtime and rejects mutable policy updates.
+    #[serde(default)]
+    pub signed_policy_required: bool,
+
+    /// Directory containing the signed bundle files used when
+    /// `signed_policy_required` is enabled.
+    #[serde(default)]
+    pub signed_policy_bundle_dir: Option<PathBuf>,
+
+    /// Verifier command executed by the gateway to validate the signed bundle.
+    #[serde(default)]
+    pub signed_policy_verifier: Option<PathBuf>,
+
+    /// Trusted public key used by the external verifier.
+    #[serde(default)]
+    pub signed_policy_trusted_key: Option<PathBuf>,
+
+    /// Subject bound to the signed bundle.
+    #[serde(default)]
+    pub signed_policy_subject: String,
+
+    /// Host-local verifier state directory used for rollback prevention.
+    #[serde(default)]
+    pub signed_policy_state_dir: Option<PathBuf>,
+
+    /// Optional revocation list consumed by the external verifier.
+    #[serde(default)]
+    pub signed_policy_revocation_file: Option<PathBuf>,
 }
 
 /// Browser-facing sandbox service routing configuration.
@@ -436,6 +466,13 @@ impl Config {
             host_gateway_ip: String::new(),
             enable_user_namespaces: false,
             service_routing: ServiceRoutingConfig::default(),
+            signed_policy_required: false,
+            signed_policy_bundle_dir: None,
+            signed_policy_verifier: None,
+            signed_policy_trusted_key: None,
+            signed_policy_subject: String::new(),
+            signed_policy_state_dir: None,
+            signed_policy_revocation_file: None,
         }
     }
 
@@ -475,6 +512,48 @@ impl Config {
     #[must_use]
     pub fn with_log_level(mut self, level: impl Into<String>) -> Self {
         self.log_level = level.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_signed_policy_required(mut self, value: bool) -> Self {
+        self.signed_policy_required = value;
+        self
+    }
+
+    #[must_use]
+    pub fn with_signed_policy_bundle_dir(mut self, path: PathBuf) -> Self {
+        self.signed_policy_bundle_dir = Some(path);
+        self
+    }
+
+    #[must_use]
+    pub fn with_signed_policy_verifier(mut self, path: PathBuf) -> Self {
+        self.signed_policy_verifier = Some(path);
+        self
+    }
+
+    #[must_use]
+    pub fn with_signed_policy_trusted_key(mut self, path: PathBuf) -> Self {
+        self.signed_policy_trusted_key = Some(path);
+        self
+    }
+
+    #[must_use]
+    pub fn with_signed_policy_subject(mut self, subject: impl Into<String>) -> Self {
+        self.signed_policy_subject = subject.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_signed_policy_state_dir(mut self, path: PathBuf) -> Self {
+        self.signed_policy_state_dir = Some(path);
+        self
+    }
+
+    #[must_use]
+    pub fn with_signed_policy_revocation_file(mut self, path: PathBuf) -> Self {
+        self.signed_policy_revocation_file = Some(path);
         self
     }
 
