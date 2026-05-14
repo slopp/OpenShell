@@ -1,0 +1,1904 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Sandbox lifecycle, exec, and SSH session handlers.
+
+#![allow(clippy::ignored_unit_patterns)] // Tokio select! macro generates unit patterns
+#![allow(clippy::result_large_err)] // gRPC handlers return Result<Response<_>, Status>
+#![allow(clippy::cast_possible_truncation)] // Intentional u128->i64 etc. for timestamp math
+#![allow(clippy::cast_sign_loss)] // Intentional i32->u32 conversions from proto types
+#![allow(clippy::cast_possible_wrap)] // Intentional u32->i32 conversions for proto compat
+
+use crate::ServerState;
+use crate::persistence::{ObjectType, generate_name};
+use futures::future;
+use openshell_core::ObjectId;
+use openshell_core::proto::{
+    AttachSandboxProviderRequest, AttachSandboxProviderResponse, CreateSandboxRequest,
+    CreateSshSessionRequest, CreateSshSessionResponse, DeleteSandboxRequest, DeleteSandboxResponse,
+    DetachSandboxProviderRequest, DetachSandboxProviderResponse, ExecSandboxEvent, ExecSandboxExit,
+    ExecSandboxRequest, ExecSandboxStderr, ExecSandboxStdout, GetSandboxRequest,
+    ListSandboxProvidersRequest, ListSandboxProvidersResponse, ListSandboxesRequest,
+    ListSandboxesResponse, Provider, RevokeSshSessionRequest, RevokeSshSessionResponse,
+    SandboxResponse, SandboxStreamEvent, SshRelayTarget, TcpForwardFrame, TcpForwardInit,
+    TcpRelayTarget, WatchSandboxRequest, relay_open, tcp_forward_init,
+};
+use openshell_core::proto::{Sandbox, SandboxPhase, SandboxTemplate, SshSession};
+use prost::Message;
+use std::net::IpAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Request, Response, Status};
+use tracing::{info, warn};
+
+use russh::ChannelMsg;
+use russh::client::AuthResult;
+
+use super::provider::{get_provider_record, is_valid_env_key};
+use super::validation::{
+    level_matches, source_matches, validate_exec_request_fields, validate_policy_safety,
+    validate_sandbox_spec,
+};
+use super::{MAX_PAGE_SIZE, MAX_PROVIDERS, clamp_limit, current_time_ms};
+
+const TCP_FORWARD_CHUNK_SIZE: usize = 64 * 1024;
+
+// ---------------------------------------------------------------------------
+// Sandbox lifecycle handlers
+// ---------------------------------------------------------------------------
+
+pub(super) async fn handle_create_sandbox(
+    state: &Arc<ServerState>,
+    request: Request<CreateSandboxRequest>,
+) -> Result<Response<SandboxResponse>, Status> {
+    use crate::persistence::current_time_ms;
+
+    let request = request.into_inner();
+    let spec = request
+        .spec
+        .ok_or_else(|| Status::invalid_argument("spec is required"))?;
+
+    // Validate field sizes before any I/O (fail fast on oversized payloads).
+    validate_sandbox_spec(&request.name, &spec)?;
+
+    // Validate labels (keys and values must meet Kubernetes requirements).
+    for (key, value) in &request.labels {
+        crate::grpc::validation::validate_label_key(key)?;
+        crate::grpc::validation::validate_label_value(value)?;
+    }
+
+    // Validate provider names exist (fail fast).
+    for name in &spec.providers {
+        state
+            .store
+            .get_message_by_name::<Provider>(name)
+            .await
+            .map_err(|e| Status::internal(format!("fetch provider failed: {e}")))?
+            .ok_or_else(|| Status::failed_precondition(format!("provider '{name}' not found")))?;
+    }
+
+    // Ensure the template always carries the resolved image.
+    let mut spec = spec;
+    let template = spec.template.get_or_insert_with(SandboxTemplate::default);
+    if template.image.is_empty() {
+        template.image = state.compute.default_image().to_string();
+    }
+
+    // Ensure process identity defaults to "sandbox" when missing or
+    // empty, then validate policy safety before persisting.
+    if let Some(ref mut policy) = spec.policy {
+        if state.config.signed_policy_required {
+            return Err(Status::failed_precondition(
+                "signed policy mode is enabled; omit sandbox policy and rely on the verified host bundle",
+            ));
+        }
+        openshell_policy::ensure_sandbox_process_identity(policy);
+        validate_policy_safety(policy)?;
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let name = if request.name.is_empty() {
+        petname::petname(2, "-").unwrap_or_else(generate_name)
+    } else {
+        request.name.clone()
+    };
+
+    let now_ms = current_time_ms();
+
+    let sandbox = Sandbox {
+        metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+            id: id.clone(),
+            name: name.clone(),
+            created_at_ms: now_ms,
+            labels: request.labels.clone(),
+        }),
+        spec: Some(spec),
+        status: None,
+        phase: SandboxPhase::Provisioning as i32,
+        current_policy_version: 0,
+    };
+
+    // Ensure metadata is valid (defense in depth - should always be true for server-constructed metadata)
+    super::validation::validate_object_metadata(sandbox.metadata.as_ref(), "sandbox")?;
+
+    state
+        .compute
+        .validate_sandbox_create(&sandbox)
+        .await
+        .map_err(|status| {
+            warn!(error = %status, "Rejecting sandbox create request");
+            status
+        })?;
+
+    let sandbox = state.compute.create_sandbox(sandbox).await?;
+
+    info!(
+        sandbox_id = %id,
+        sandbox_name = %name,
+        "CreateSandbox request completed successfully"
+    );
+    Ok(Response::new(SandboxResponse {
+        sandbox: Some(sandbox),
+    }))
+}
+
+pub(super) async fn handle_get_sandbox(
+    state: &Arc<ServerState>,
+    request: Request<GetSandboxRequest>,
+) -> Result<Response<SandboxResponse>, Status> {
+    let name = request.into_inner().name;
+    if name.is_empty() {
+        return Err(Status::invalid_argument("name is required"));
+    }
+
+    let sandbox = state
+        .store
+        .get_message_by_name::<Sandbox>(&name)
+        .await
+        .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?;
+
+    let sandbox = sandbox.ok_or_else(|| Status::not_found("sandbox not found"))?;
+    Ok(Response::new(SandboxResponse {
+        sandbox: Some(sandbox),
+    }))
+}
+
+pub(super) async fn handle_list_sandboxes(
+    state: &Arc<ServerState>,
+    request: Request<ListSandboxesRequest>,
+) -> Result<Response<ListSandboxesResponse>, Status> {
+    let request = request.into_inner();
+    let limit = clamp_limit(request.limit, 100, MAX_PAGE_SIZE);
+
+    // If no label selector is provided, use the unfiltered list path
+    let records = if request.label_selector.is_empty() {
+        state
+            .store
+            .list(Sandbox::object_type(), limit, request.offset)
+            .await
+            .map_err(|e| Status::internal(format!("list sandboxes failed: {e}")))?
+    } else {
+        crate::grpc::validation::validate_label_selector(&request.label_selector)?;
+        state
+            .store
+            .list_with_selector(
+                Sandbox::object_type(),
+                &request.label_selector,
+                limit,
+                request.offset,
+            )
+            .await
+            .map_err(|e| Status::internal(format!("list sandboxes with selector failed: {e}")))?
+    };
+
+    let mut sandboxes = Vec::with_capacity(records.len());
+    for record in records {
+        let sandbox = Sandbox::decode(record.payload.as_slice())
+            .map_err(|e| Status::internal(format!("decode sandbox failed: {e}")))?;
+        sandboxes.push(sandbox);
+    }
+
+    Ok(Response::new(ListSandboxesResponse { sandboxes }))
+}
+
+pub(super) async fn handle_list_sandbox_providers(
+    state: &Arc<ServerState>,
+    request: Request<ListSandboxProvidersRequest>,
+) -> Result<Response<ListSandboxProvidersResponse>, Status> {
+    let sandbox = sandbox_by_name(state, &request.into_inner().sandbox_name).await?;
+    let providers = providers_for_sandbox(state, &sandbox).await?;
+    Ok(Response::new(ListSandboxProvidersResponse { providers }))
+}
+
+pub(super) async fn handle_attach_sandbox_provider(
+    state: &Arc<ServerState>,
+    request: Request<AttachSandboxProviderRequest>,
+) -> Result<Response<AttachSandboxProviderResponse>, Status> {
+    let request = request.into_inner();
+    if request.provider_name.is_empty() {
+        return Err(Status::invalid_argument("provider_name is required"));
+    }
+
+    get_provider_record(state.store.as_ref(), &request.provider_name)
+        .await
+        .map_err(|err| {
+            if err.code() == tonic::Code::NotFound {
+                Status::failed_precondition(format!(
+                    "provider '{}' not found",
+                    request.provider_name
+                ))
+            } else {
+                err
+            }
+        })?;
+
+    let _sandbox_sync_guard = state.compute.sandbox_sync_guard().await;
+    let mut sandbox = sandbox_by_name(state, &request.sandbox_name).await?;
+    let sandbox_name = sandbox
+        .metadata
+        .as_ref()
+        .map_or_else(String::new, |metadata| metadata.name.clone());
+    let spec = sandbox
+        .spec
+        .as_mut()
+        .ok_or_else(|| Status::failed_precondition("sandbox spec is missing"))?;
+
+    dedupe_provider_names(&mut spec.providers);
+    let attached = if spec
+        .providers
+        .iter()
+        .any(|name| name == &request.provider_name)
+    {
+        false
+    } else {
+        if spec.providers.len() >= MAX_PROVIDERS {
+            return Err(Status::invalid_argument(format!(
+                "providers list exceeds maximum ({MAX_PROVIDERS})"
+            )));
+        }
+        spec.providers.push(request.provider_name.clone());
+        true
+    };
+    validate_sandbox_spec(&sandbox_name, spec)?;
+
+    state
+        .store
+        .put_message(&sandbox)
+        .await
+        .map_err(|e| Status::internal(format!("persist sandbox failed: {e}")))?;
+
+    info!(
+        sandbox_name = %request.sandbox_name,
+        provider_name = %request.provider_name,
+        attached,
+        "AttachSandboxProvider request completed successfully"
+    );
+
+    Ok(Response::new(AttachSandboxProviderResponse {
+        sandbox: Some(sandbox),
+        attached,
+    }))
+}
+
+pub(super) async fn handle_detach_sandbox_provider(
+    state: &Arc<ServerState>,
+    request: Request<DetachSandboxProviderRequest>,
+) -> Result<Response<DetachSandboxProviderResponse>, Status> {
+    let request = request.into_inner();
+    if request.provider_name.is_empty() {
+        return Err(Status::invalid_argument("provider_name is required"));
+    }
+
+    let _sandbox_sync_guard = state.compute.sandbox_sync_guard().await;
+    let mut sandbox = sandbox_by_name(state, &request.sandbox_name).await?;
+    let sandbox_name = sandbox
+        .metadata
+        .as_ref()
+        .map_or_else(String::new, |metadata| metadata.name.clone());
+    let spec = sandbox
+        .spec
+        .as_mut()
+        .ok_or_else(|| Status::failed_precondition("sandbox spec is missing"))?;
+
+    let before_len = spec.providers.len();
+    spec.providers.retain(|name| name != &request.provider_name);
+    let detached = spec.providers.len() != before_len;
+    dedupe_provider_names(&mut spec.providers);
+    validate_sandbox_spec(&sandbox_name, spec)?;
+
+    state
+        .store
+        .put_message(&sandbox)
+        .await
+        .map_err(|e| Status::internal(format!("persist sandbox failed: {e}")))?;
+
+    info!(
+        sandbox_name = %request.sandbox_name,
+        provider_name = %request.provider_name,
+        detached,
+        "DetachSandboxProvider request completed successfully"
+    );
+
+    Ok(Response::new(DetachSandboxProviderResponse {
+        sandbox: Some(sandbox),
+        detached,
+    }))
+}
+
+pub(super) async fn handle_delete_sandbox(
+    state: &Arc<ServerState>,
+    request: Request<DeleteSandboxRequest>,
+) -> Result<Response<DeleteSandboxResponse>, Status> {
+    let name = request.into_inner().name;
+    if name.is_empty() {
+        return Err(Status::invalid_argument("name is required"));
+    }
+
+    let deleted = state.compute.delete_sandbox(&name).await?;
+    info!(sandbox_name = %name, "DeleteSandbox request completed successfully");
+    Ok(Response::new(DeleteSandboxResponse { deleted }))
+}
+
+async fn sandbox_by_name(state: &Arc<ServerState>, name: &str) -> Result<Sandbox, Status> {
+    if name.is_empty() {
+        return Err(Status::invalid_argument("sandbox_name is required"));
+    }
+
+    state
+        .store
+        .get_message_by_name::<Sandbox>(name)
+        .await
+        .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
+        .ok_or_else(|| Status::not_found("sandbox not found"))
+}
+
+async fn providers_for_sandbox(
+    state: &Arc<ServerState>,
+    sandbox: &Sandbox,
+) -> Result<Vec<Provider>, Status> {
+    let provider_names = sandbox
+        .spec
+        .as_ref()
+        .map(|spec| spec.providers.as_slice())
+        .ok_or_else(|| Status::failed_precondition("sandbox spec is missing"))?;
+
+    let mut providers = Vec::with_capacity(provider_names.len());
+    for name in provider_names {
+        let provider = get_provider_record(state.store.as_ref(), name)
+            .await
+            .map_err(|err| {
+                if err.code() == tonic::Code::NotFound {
+                    Status::failed_precondition(format!("provider '{name}' not found"))
+                } else {
+                    err
+                }
+            })?;
+        providers.push(provider);
+    }
+    Ok(providers)
+}
+
+fn dedupe_provider_names(provider_names: &mut Vec<String>) {
+    let mut index = 0;
+    while index < provider_names.len() {
+        if provider_names[..index].contains(&provider_names[index]) {
+            provider_names.remove(index);
+        } else {
+            index += 1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Watch handler
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::unused_async)] // Must be async to match the trait signature
+pub(super) async fn handle_watch_sandbox(
+    state: &Arc<ServerState>,
+    request: Request<WatchSandboxRequest>,
+) -> Result<Response<ReceiverStream<Result<SandboxStreamEvent, Status>>>, Status> {
+    let req = request.into_inner();
+    if req.id.is_empty() {
+        return Err(Status::invalid_argument("id is required"));
+    }
+    let sandbox_id = req.id.clone();
+
+    let follow_status = req.follow_status;
+    let follow_logs = req.follow_logs;
+    let follow_events = req.follow_events;
+    let log_tail = if req.log_tail_lines == 0 {
+        200
+    } else {
+        req.log_tail_lines
+    };
+    let stop_on_terminal = req.stop_on_terminal;
+    let log_since_ms = req.log_since_ms;
+    let log_sources = req.log_sources;
+    let log_min_level = req.log_min_level;
+
+    let (tx, rx) = mpsc::channel::<Result<SandboxStreamEvent, Status>>(256);
+    let state = state.clone();
+
+    // Spawn producer task.
+    tokio::spawn(async move {
+        // Validate that the sandbox exists BEFORE subscribing to any buses.
+        match state.store.get_message::<Sandbox>(&sandbox_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let _ = tx.send(Err(Status::not_found("sandbox not found"))).await;
+                return;
+            }
+            Err(e) => {
+                let _ = tx
+                    .send(Err(Status::internal(format!("fetch sandbox failed: {e}"))))
+                    .await;
+                return;
+            }
+        }
+
+        // Subscribe to all buses BEFORE reading the snapshot.
+        let mut status_rx = if follow_status {
+            Some(state.sandbox_watch_bus.subscribe(&sandbox_id))
+        } else {
+            None
+        };
+        let mut log_rx = if follow_logs {
+            Some(state.tracing_log_bus.subscribe(&sandbox_id))
+        } else {
+            None
+        };
+        let mut platform_rx = if follow_events {
+            Some(
+                state
+                    .tracing_log_bus
+                    .platform_event_bus
+                    .subscribe(&sandbox_id),
+            )
+        } else {
+            None
+        };
+
+        // Re-read the snapshot now that we have subscriptions active.
+        match state.store.get_message::<Sandbox>(&sandbox_id).await {
+            Ok(Some(sandbox)) => {
+                state.sandbox_index.update_from_sandbox(&sandbox);
+                let _ = tx
+                    .send(Ok(SandboxStreamEvent {
+                        payload: Some(
+                            openshell_core::proto::sandbox_stream_event::Payload::Sandbox(
+                                sandbox.clone(),
+                            ),
+                        ),
+                    }))
+                    .await;
+
+                if stop_on_terminal {
+                    let phase =
+                        SandboxPhase::try_from(sandbox.phase).unwrap_or(SandboxPhase::Unknown);
+                    if phase == SandboxPhase::Ready {
+                        return;
+                    }
+                }
+            }
+            Ok(None) => {
+                let _ = tx.send(Err(Status::not_found("sandbox not found"))).await;
+                return;
+            }
+            Err(e) => {
+                let _ = tx
+                    .send(Err(Status::internal(format!("fetch sandbox failed: {e}"))))
+                    .await;
+                return;
+            }
+        }
+
+        // Replay tail logs (best-effort), filtered by log_since_ms and log_sources.
+        if follow_logs {
+            for evt in state.tracing_log_bus.tail(&sandbox_id, log_tail as usize) {
+                if let Some(openshell_core::proto::sandbox_stream_event::Payload::Log(ref log)) =
+                    evt.payload
+                {
+                    if log_since_ms > 0 && log.timestamp_ms < log_since_ms {
+                        continue;
+                    }
+                    if !log_sources.is_empty() && !source_matches(&log.source, &log_sources) {
+                        continue;
+                    }
+                    if !level_matches(&log.level, &log_min_level) {
+                        continue;
+                    }
+                }
+                if tx.send(Ok(evt)).await.is_err() {
+                    return;
+                }
+            }
+        }
+
+        // Replay buffered platform events.
+        if follow_events {
+            for evt in state
+                .tracing_log_bus
+                .platform_event_bus
+                .tail(&sandbox_id, 50)
+            {
+                if tx.send(Ok(evt)).await.is_err() {
+                    return;
+                }
+            }
+        }
+
+        loop {
+            tokio::select! {
+                res = async {
+                    match status_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => future::pending().await,
+                    }
+                } => {
+                    match res {
+                        Ok(()) => {
+                            match state.store.get_message::<Sandbox>(&sandbox_id).await {
+                                Ok(Some(sandbox)) => {
+                                    state.sandbox_index.update_from_sandbox(&sandbox);
+                                    if tx.send(Ok(SandboxStreamEvent { payload: Some(openshell_core::proto::sandbox_stream_event::Payload::Sandbox(sandbox.clone()))})).await.is_err() {
+                                        return;
+                                    }
+                                    if stop_on_terminal {
+                                        let phase = SandboxPhase::try_from(sandbox.phase).unwrap_or(SandboxPhase::Unknown);
+                                        if phase == SandboxPhase::Ready {
+                                            return;
+                                        }
+                                    }
+                                }
+                                Ok(None) => {
+                                    return;
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(Err(Status::internal(format!("fetch sandbox failed: {e}")))).await;
+                                    return;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(crate::sandbox_watch::broadcast_to_status(err))).await;
+                            return;
+                        }
+                    }
+                }
+                res = async {
+                    match log_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => future::pending().await,
+                    }
+                } => {
+                    match res {
+                        Ok(evt) => {
+                            if let Some(openshell_core::proto::sandbox_stream_event::Payload::Log(ref log)) = evt.payload {
+                                if !log_sources.is_empty() && !source_matches(&log.source, &log_sources) {
+                                    continue;
+                                }
+                                if !level_matches(&log.level, &log_min_level) {
+                                    continue;
+                                }
+                            }
+                            if tx.send(Ok(evt)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(crate::sandbox_watch::broadcast_to_status(err))).await;
+                            return;
+                        }
+                    }
+                }
+                res = async {
+                    match platform_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => future::pending().await,
+                    }
+                } => {
+                    match res {
+                        Ok(evt) => {
+                            if tx.send(Ok(evt)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(crate::sandbox_watch::broadcast_to_status(err))).await;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(Response::new(ReceiverStream::new(rx)))
+}
+
+// ---------------------------------------------------------------------------
+// Exec handler
+// ---------------------------------------------------------------------------
+
+pub(super) async fn handle_exec_sandbox(
+    state: &Arc<ServerState>,
+    request: Request<ExecSandboxRequest>,
+) -> Result<Response<ReceiverStream<Result<ExecSandboxEvent, Status>>>, Status> {
+    use openshell_core::ObjectId;
+
+    let req = request.into_inner();
+    if req.sandbox_id.is_empty() {
+        return Err(Status::invalid_argument("sandbox_id is required"));
+    }
+    if req.command.is_empty() {
+        return Err(Status::invalid_argument("command is required"));
+    }
+    if req.environment.keys().any(|key| !is_valid_env_key(key)) {
+        return Err(Status::invalid_argument(
+            "environment keys must match ^[A-Za-z_][A-Za-z0-9_]*$",
+        ));
+    }
+    validate_exec_request_fields(&req)?;
+
+    let sandbox = state
+        .store
+        .get_message::<Sandbox>(&req.sandbox_id)
+        .await
+        .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
+        .ok_or_else(|| Status::not_found("sandbox not found"))?;
+
+    if SandboxPhase::try_from(sandbox.phase).ok() != Some(SandboxPhase::Ready) {
+        return Err(Status::failed_precondition("sandbox is not ready"));
+    }
+
+    // Open a relay channel through the supervisor session. Use a 15s
+    // session-wait timeout, enough to cover a transient supervisor reconnect
+    // while still failing quickly during normal operation.
+    let (channel_id, relay_rx) = state
+        .supervisor_sessions
+        .open_relay(sandbox.object_id(), std::time::Duration::from_secs(15))
+        .await
+        .map_err(|e| Status::unavailable(format!("supervisor relay failed: {e}")))?;
+
+    let command_str = build_remote_exec_command(&req)
+        .map_err(|e| Status::invalid_argument(format!("command construction failed: {e}")))?;
+    let stdin_payload = req.stdin;
+    let timeout_seconds = req.timeout_seconds;
+    let request_tty = req.tty;
+
+    let sandbox_id = sandbox.object_id().to_string();
+
+    let (tx, rx) = mpsc::channel::<Result<ExecSandboxEvent, Status>>(256);
+    tokio::spawn(async move {
+        // Wait for the supervisor's reverse CONNECT to deliver the relay stream.
+        let relay_stream = match tokio::time::timeout(std::time::Duration::from_secs(10), relay_rx)
+            .await
+        {
+            Ok(Ok(Ok(stream))) => stream,
+            Ok(Ok(Err(status))) => {
+                warn!(sandbox_id = %sandbox_id, channel_id = %channel_id, error = %status.message(), "ExecSandbox: relay target open failed");
+                let _ = tx.send(Err(status)).await;
+                return;
+            }
+            Ok(Err(_)) => {
+                warn!(sandbox_id = %sandbox_id, channel_id = %channel_id, "ExecSandbox: relay channel dropped");
+                let _ = tx
+                    .send(Err(Status::unavailable("relay channel dropped")))
+                    .await;
+                return;
+            }
+            Err(_) => {
+                warn!(sandbox_id = %sandbox_id, channel_id = %channel_id, "ExecSandbox: relay open timed out");
+                let _ = tx
+                    .send(Err(Status::deadline_exceeded("relay open timed out")))
+                    .await;
+                return;
+            }
+        };
+
+        if let Err(err) = stream_exec_over_relay(
+            tx.clone(),
+            &sandbox_id,
+            &channel_id,
+            relay_stream,
+            &command_str,
+            stdin_payload,
+            timeout_seconds,
+            request_tty,
+        )
+        .await
+        {
+            warn!(sandbox_id = %sandbox_id, error = %err, "ExecSandbox failed");
+            let _ = tx.send(Err(err)).await;
+        }
+    });
+
+    Ok(Response::new(ReceiverStream::new(rx)))
+}
+
+pub(super) async fn handle_forward_tcp(
+    state: &Arc<ServerState>,
+    request: Request<tonic::Streaming<TcpForwardFrame>>,
+) -> Result<
+    Response<
+        Pin<Box<dyn tokio_stream::Stream<Item = Result<TcpForwardFrame, Status>> + Send + 'static>>,
+    >,
+    Status,
+> {
+    let mut inbound = request.into_inner();
+    let first = inbound
+        .message()
+        .await?
+        .ok_or_else(|| Status::invalid_argument("empty ForwardTcp stream"))?;
+    let Some(openshell_core::proto::tcp_forward_frame::Payload::Init(init)) = first.payload else {
+        return Err(Status::invalid_argument(
+            "first TcpForwardFrame must be init",
+        ));
+    };
+
+    let target = validate_tcp_forward_init(&init)?;
+
+    let sandbox = state
+        .store
+        .get_message::<Sandbox>(&init.sandbox_id)
+        .await
+        .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
+        .ok_or_else(|| Status::not_found("sandbox not found"))?;
+
+    if SandboxPhase::try_from(sandbox.phase).ok() != Some(SandboxPhase::Ready) {
+        return Err(Status::failed_precondition("sandbox is not ready"));
+    }
+
+    let connection_guard = acquire_forward_connection_guard(state, &init, &sandbox).await?;
+    let (channel_id, relay_rx) = state
+        .supervisor_sessions
+        .open_relay_with_target(
+            sandbox.object_id(),
+            target,
+            init.service_id.clone(),
+            std::time::Duration::from_secs(15),
+        )
+        .await
+        .map_err(|e| Status::unavailable(format!("supervisor relay failed: {e}")))?;
+
+    let sandbox_id = sandbox.object_id().to_string();
+    let (tx, rx) = mpsc::channel::<Result<TcpForwardFrame, Status>>(256);
+    tokio::spawn(async move {
+        let _connection_guard = connection_guard;
+        let relay_stream = match tokio::time::timeout(std::time::Duration::from_secs(10), relay_rx)
+            .await
+        {
+            Ok(Ok(Ok(stream))) => stream,
+            Ok(Ok(Err(status))) => {
+                warn!(sandbox_id = %sandbox_id, channel_id = %channel_id, error = %status.message(), "ForwardTcp: relay target open failed");
+                let _ = tx.send(Err(status)).await;
+                return;
+            }
+            Ok(Err(_)) => {
+                warn!(sandbox_id = %sandbox_id, channel_id = %channel_id, "ForwardTcp: relay channel dropped");
+                let _ = tx
+                    .send(Err(Status::unavailable("relay channel dropped")))
+                    .await;
+                return;
+            }
+            Err(_) => {
+                warn!(sandbox_id = %sandbox_id, channel_id = %channel_id, "ForwardTcp: relay open timed out");
+                let _ = tx
+                    .send(Err(Status::deadline_exceeded("relay open timed out")))
+                    .await;
+                return;
+            }
+        };
+
+        bridge_forward_tcp_stream(inbound, relay_stream, tx, &sandbox_id, &channel_id).await;
+    });
+
+    let stream: Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<TcpForwardFrame, Status>> + Send + 'static>,
+    > = Box::pin(ReceiverStream::new(rx));
+    Ok(Response::new(stream))
+}
+
+struct ForwardConnectionGuard {
+    state: Arc<ServerState>,
+    token: Option<String>,
+    sandbox_id: String,
+}
+
+impl Drop for ForwardConnectionGuard {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.as_deref() {
+            decrement_ssh_connection_count(&self.state.ssh_connections_by_token, token);
+            decrement_ssh_connection_count(
+                &self.state.ssh_connections_by_sandbox,
+                &self.sandbox_id,
+            );
+        }
+    }
+}
+
+async fn acquire_forward_connection_guard(
+    state: &Arc<ServerState>,
+    init: &TcpForwardInit,
+    sandbox: &Sandbox,
+) -> Result<ForwardConnectionGuard, Status> {
+    let sandbox_id = sandbox.object_id().to_string();
+    let token = init.authorization_token.trim();
+    if token.is_empty() {
+        return Err(Status::unauthenticated(
+            "authorization_token is required for ForwardTcp",
+        ));
+    }
+
+    validate_ssh_forward_token(state, token, &sandbox_id).await?;
+    acquire_ssh_connection_slots(
+        &state.ssh_connections_by_token,
+        &state.ssh_connections_by_sandbox,
+        token,
+        &sandbox_id,
+    )?;
+
+    Ok(ForwardConnectionGuard {
+        state: state.clone(),
+        token: Some(token.to_string()),
+        sandbox_id,
+    })
+}
+
+async fn validate_ssh_forward_token(
+    state: &Arc<ServerState>,
+    token: &str,
+    sandbox_id: &str,
+) -> Result<(), Status> {
+    let session = state
+        .store
+        .get_message::<SshSession>(token)
+        .await
+        .map_err(|e| Status::internal(format!("fetch SSH session failed: {e}")))?
+        .ok_or_else(|| Status::unauthenticated("SSH session token not found"))?;
+
+    if session.revoked || session.sandbox_id != sandbox_id {
+        return Err(Status::unauthenticated("SSH session token is not valid"));
+    }
+
+    if session.expires_at_ms > 0 {
+        let now_ms = current_time_ms();
+        if now_ms > session.expires_at_ms {
+            return Err(Status::unauthenticated("SSH session token expired"));
+        }
+    }
+
+    Ok(())
+}
+
+fn acquire_ssh_connection_slots(
+    token_counts: &std::sync::Mutex<std::collections::HashMap<String, u32>>,
+    sandbox_counts: &std::sync::Mutex<std::collections::HashMap<String, u32>>,
+    token: &str,
+    sandbox_id: &str,
+) -> Result<(), Status> {
+    const MAX_CONNECTIONS_PER_TOKEN: u32 = 3;
+    const MAX_CONNECTIONS_PER_SANDBOX: u32 = 20;
+
+    {
+        let mut counts = token_counts.lock().unwrap();
+        let count = counts.entry(token.to_string()).or_insert(0);
+        if *count >= MAX_CONNECTIONS_PER_TOKEN {
+            return Err(Status::resource_exhausted(
+                "SSH session connection limit reached",
+            ));
+        }
+        *count += 1;
+    }
+
+    {
+        let mut counts = sandbox_counts.lock().unwrap();
+        let count = counts.entry(sandbox_id.to_string()).or_insert(0);
+        if *count >= MAX_CONNECTIONS_PER_SANDBOX {
+            decrement_ssh_connection_count(token_counts, token);
+            return Err(Status::resource_exhausted(
+                "sandbox SSH connection limit reached",
+            ));
+        }
+        *count += 1;
+    }
+
+    Ok(())
+}
+
+fn decrement_ssh_connection_count(
+    counts: &std::sync::Mutex<std::collections::HashMap<String, u32>>,
+    key: &str,
+) {
+    let mut counts = counts.lock().unwrap();
+    if let Some(count) = counts.get_mut(key) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            counts.remove(key);
+        }
+    }
+}
+
+fn validate_tcp_forward_init(init: &TcpForwardInit) -> Result<relay_open::Target, Status> {
+    if init.sandbox_id.is_empty() {
+        return Err(Status::invalid_argument("sandbox_id is required"));
+    }
+
+    if let Some(target) = init.target.as_ref() {
+        return match target {
+            tcp_forward_init::Target::Ssh(_) => {
+                Ok(relay_open::Target::Ssh(SshRelayTarget::default()))
+            }
+            tcp_forward_init::Target::Tcp(target) => Ok(relay_open::Target::Tcp(
+                validate_tcp_forward_target(target)?,
+            )),
+        };
+    }
+
+    Err(Status::invalid_argument("tcp forward target is required"))
+}
+
+fn validate_tcp_forward_target(target: &TcpRelayTarget) -> Result<TcpRelayTarget, Status> {
+    if target.port == 0 || target.port > u32::from(u16::MAX) {
+        return Err(Status::invalid_argument(
+            "tcp target port must be between 1 and 65535",
+        ));
+    }
+
+    validate_tcp_target_parts(target.host.trim(), target.port).map(|host| TcpRelayTarget {
+        host,
+        port: target.port,
+    })
+}
+
+fn validate_tcp_target_parts(host: &str, _port: u32) -> Result<String, Status> {
+    if host.is_empty() {
+        return Err(Status::invalid_argument("tcp target host is required"));
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok("127.0.0.1".to_string());
+    }
+
+    let ip: IpAddr = host
+        .parse()
+        .map_err(|_| Status::invalid_argument("tcp target host must be loopback"))?;
+    if ip.is_loopback() {
+        Ok(ip.to_string())
+    } else {
+        Err(Status::invalid_argument("tcp target host must be loopback"))
+    }
+}
+
+async fn bridge_forward_tcp_stream(
+    mut inbound: tonic::Streaming<TcpForwardFrame>,
+    relay_stream: tokio::io::DuplexStream,
+    tx: mpsc::Sender<Result<TcpForwardFrame, Status>>,
+    sandbox_id: &str,
+    channel_id: &str,
+) {
+    let (mut relay_read, mut relay_write) = tokio::io::split(relay_stream);
+
+    let sandbox_id_in = sandbox_id.to_string();
+    let channel_id_in = channel_id.to_string();
+    tokio::spawn(async move {
+        loop {
+            match inbound.message().await {
+                Ok(Some(frame)) => {
+                    let Some(openshell_core::proto::tcp_forward_frame::Payload::Data(data)) =
+                        frame.payload
+                    else {
+                        warn!(sandbox_id = %sandbox_id_in, channel_id = %channel_id_in, "ForwardTcp: received non-data frame after init");
+                        break;
+                    };
+                    if data.is_empty() {
+                        continue;
+                    }
+                    if let Err(err) =
+                        tokio::io::AsyncWriteExt::write_all(&mut relay_write, &data).await
+                    {
+                        warn!(sandbox_id = %sandbox_id_in, channel_id = %channel_id_in, error = %err, "ForwardTcp: write to relay failed");
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    warn!(sandbox_id = %sandbox_id_in, channel_id = %channel_id_in, error = %err, "ForwardTcp: inbound stream failed");
+                    break;
+                }
+            }
+        }
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut relay_write).await;
+    });
+
+    let mut buf = vec![0u8; TCP_FORWARD_CHUNK_SIZE];
+    loop {
+        match tokio::io::AsyncReadExt::read(&mut relay_read, &mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let frame = TcpForwardFrame {
+                    payload: Some(openshell_core::proto::tcp_forward_frame::Payload::Data(
+                        buf[..n].to_vec(),
+                    )),
+                };
+                if tx.send(Ok(frame)).await.is_err() {
+                    break;
+                }
+            }
+            Err(err) => {
+                warn!(sandbox_id = %sandbox_id, channel_id = %channel_id, error = %err, "ForwardTcp: read from relay failed");
+                let _ = tx
+                    .send(Err(Status::unavailable(format!(
+                        "relay read failed: {err}"
+                    ))))
+                    .await;
+                break;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SSH session handlers
+// ---------------------------------------------------------------------------
+
+pub(super) async fn handle_create_ssh_session(
+    state: &Arc<ServerState>,
+    request: Request<CreateSshSessionRequest>,
+) -> Result<Response<CreateSshSessionResponse>, Status> {
+    let req = request.into_inner();
+    if req.sandbox_id.is_empty() {
+        return Err(Status::invalid_argument("sandbox_id is required"));
+    }
+
+    let sandbox = state
+        .store
+        .get_message::<Sandbox>(&req.sandbox_id)
+        .await
+        .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
+        .ok_or_else(|| Status::not_found("sandbox not found"))?;
+
+    if SandboxPhase::try_from(sandbox.phase).ok() != Some(SandboxPhase::Ready) {
+        return Err(Status::failed_precondition("sandbox is not ready"));
+    }
+
+    let token = uuid::Uuid::new_v4().to_string();
+    let now_ms = current_time_ms();
+    let expires_at_ms = if state.config.ssh_session_ttl_secs > 0 {
+        now_ms + (state.config.ssh_session_ttl_secs as i64 * 1000)
+    } else {
+        0
+    };
+    let session = SshSession {
+        metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+            id: token.clone(),
+            name: generate_name(),
+            created_at_ms: now_ms,
+            labels: std::collections::HashMap::new(),
+        }),
+        sandbox_id: req.sandbox_id.clone(),
+        token: token.clone(),
+        revoked: false,
+        expires_at_ms,
+    };
+
+    // Ensure metadata is valid (defense in depth - should always be true for server-constructed metadata)
+    super::validation::validate_object_metadata(session.metadata.as_ref(), "ssh_session")?;
+
+    state
+        .store
+        .put_message(&session)
+        .await
+        .map_err(|e| Status::internal(format!("persist ssh session failed: {e}")))?;
+
+    let (gateway_host, gateway_port) = resolve_gateway(&state.config);
+    let scheme = if state.config.tls.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+
+    Ok(Response::new(CreateSshSessionResponse {
+        sandbox_id: req.sandbox_id,
+        token,
+        gateway_host,
+        gateway_port: gateway_port.into(),
+        gateway_scheme: scheme.to_string(),
+        host_key_fingerprint: String::new(),
+        expires_at_ms,
+    }))
+}
+
+pub(super) async fn handle_revoke_ssh_session(
+    state: &Arc<ServerState>,
+    request: Request<RevokeSshSessionRequest>,
+) -> Result<Response<RevokeSshSessionResponse>, Status> {
+    let token = request.into_inner().token;
+    if token.is_empty() {
+        return Err(Status::invalid_argument("token is required"));
+    }
+
+    let session = state
+        .store
+        .get_message::<SshSession>(&token)
+        .await
+        .map_err(|e| Status::internal(format!("fetch ssh session failed: {e}")))?;
+
+    let Some(mut session) = session else {
+        return Ok(Response::new(RevokeSshSessionResponse { revoked: false }));
+    };
+
+    session.revoked = true;
+    state
+        .store
+        .put_message(&session)
+        .await
+        .map_err(|e| Status::internal(format!("persist ssh session failed: {e}")))?;
+
+    Ok(Response::new(RevokeSshSessionResponse { revoked: true }))
+}
+
+// ---------------------------------------------------------------------------
+// Exec transport helpers
+// ---------------------------------------------------------------------------
+
+fn resolve_gateway(config: &openshell_core::Config) -> (String, u16) {
+    let host = if config.ssh_gateway_host.is_empty() {
+        config.bind_address.ip().to_string()
+    } else {
+        config.ssh_gateway_host.clone()
+    };
+    let port = if config.ssh_gateway_port == 0 {
+        config.bind_address.port()
+    } else {
+        config.ssh_gateway_port
+    };
+    (host, port)
+}
+
+/// Shell-escape a value for embedding in a POSIX shell command.
+///
+/// Wraps unsafe values in single quotes with the standard `'\''` idiom for
+/// embedded single-quote characters. Rejects null bytes which can truncate
+/// shell parsing at the C level.
+fn shell_escape(value: &str) -> Result<String, String> {
+    if value.bytes().any(|b| b == 0) {
+        return Err("value contains null bytes".to_string());
+    }
+    if value.bytes().any(|b| b == b'\n' || b == b'\r') {
+        return Err("value contains newline or carriage return".to_string());
+    }
+    if value.is_empty() {
+        return Ok("''".to_string());
+    }
+    let safe = value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'/' | b'-' | b'_'));
+    if safe {
+        return Ok(value.to_string());
+    }
+    let escaped = value.replace('\'', "'\"'\"'");
+    Ok(format!("'{escaped}'"))
+}
+
+/// Maximum total length of the assembled shell command string.
+const MAX_COMMAND_STRING_LEN: usize = 256 * 1024; // 256 KiB
+
+fn build_remote_exec_command(req: &ExecSandboxRequest) -> Result<String, String> {
+    let mut parts = Vec::new();
+    let mut env_entries = req.environment.iter().collect::<Vec<_>>();
+    env_entries.sort_by_key(|(a, _)| *a);
+    for (key, value) in env_entries {
+        parts.push(format!("{key}={}", shell_escape(value)?));
+    }
+    for arg in &req.command {
+        parts.push(shell_escape(arg)?);
+    }
+    let command = parts.join(" ");
+    let result = if req.workdir.is_empty() {
+        command
+    } else {
+        format!("cd {} && {command}", shell_escape(&req.workdir)?)
+    };
+    if result.len() > MAX_COMMAND_STRING_LEN {
+        return Err(format!(
+            "assembled command string exceeds {MAX_COMMAND_STRING_LEN} byte limit"
+        ));
+    }
+    Ok(result)
+}
+
+/// Execute a command over an SSH transport relayed through a supervisor session.
+///
+/// This is the relay equivalent of `stream_exec_over_ssh`. Instead of dialing a
+/// sandbox endpoint directly, the SSH transport runs over a `DuplexStream` that
+/// is bridged to the supervisor's local SSH daemon via `RelayStream`.
+#[allow(clippy::too_many_arguments)]
+async fn stream_exec_over_relay(
+    tx: mpsc::Sender<Result<ExecSandboxEvent, Status>>,
+    sandbox_id: &str,
+    channel_id: &str,
+    relay_stream: tokio::io::DuplexStream,
+    command: &str,
+    stdin_payload: Vec<u8>,
+    timeout_seconds: u32,
+    request_tty: bool,
+) -> Result<(), Status> {
+    let command_preview: String = command.chars().take(120).collect();
+    info!(
+        sandbox_id = %sandbox_id,
+        channel_id = %channel_id,
+        command_len = command.len(),
+        stdin_len = stdin_payload.len(),
+        command_preview = %command_preview,
+        "ExecSandbox (relay): command started"
+    );
+
+    let (local_proxy_port, proxy_task) = start_single_use_ssh_proxy_over_relay(relay_stream)
+        .await
+        .map_err(|e| Status::internal(format!("failed to start relay proxy: {e}")))?;
+
+    let exec = run_exec_with_russh(
+        local_proxy_port,
+        command,
+        stdin_payload,
+        request_tty,
+        tx.clone(),
+    );
+
+    let exec_result = if timeout_seconds == 0 {
+        exec.await
+    } else if let Ok(r) = tokio::time::timeout(
+        std::time::Duration::from_secs(u64::from(timeout_seconds)),
+        exec,
+    )
+    .await
+    {
+        r
+    } else {
+        let _ = tx
+            .send(Ok(ExecSandboxEvent {
+                payload: Some(openshell_core::proto::exec_sandbox_event::Payload::Exit(
+                    ExecSandboxExit { exit_code: 124 },
+                )),
+            }))
+            .await;
+        let _ = proxy_task.await;
+        return Ok(());
+    };
+
+    let exit_code = match exec_result {
+        Ok(code) => code,
+        Err(status) => {
+            let _ = proxy_task.await;
+            return Err(status);
+        }
+    };
+
+    let _ = proxy_task.await;
+
+    let _ = tx
+        .send(Ok(ExecSandboxEvent {
+            payload: Some(openshell_core::proto::exec_sandbox_event::Payload::Exit(
+                ExecSandboxExit { exit_code },
+            )),
+        }))
+        .await;
+
+    Ok(())
+}
+
+/// Create a localhost SSH proxy that bridges to a relay `DuplexStream`.
+///
+/// The proxy forwards raw SSH bytes between the `russh` client and the relay.
+/// The supervisor bridges the relay to its Unix-socket SSH daemon; filesystem
+/// permissions on that socket are the only access-control boundary.
+async fn start_single_use_ssh_proxy_over_relay(
+    mut relay_stream: tokio::io::DuplexStream,
+) -> Result<(u16, tokio::task::JoinHandle<()>), Box<dyn std::error::Error + Send + Sync>> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let port = listener.local_addr()?.port();
+
+    let task = tokio::spawn(async move {
+        let Ok((mut client_conn, _)) = listener.accept().await else {
+            warn!("SSH relay proxy: failed to accept local connection");
+            return;
+        };
+        let _ = tokio::io::copy_bidirectional(&mut client_conn, &mut relay_stream).await;
+    });
+
+    Ok((port, task))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SandboxSshClientHandler;
+
+impl russh::client::Handler for SandboxSshClientHandler {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        _server_public_key: &russh::keys::PublicKey,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+}
+
+async fn run_exec_with_russh(
+    local_proxy_port: u16,
+    command: &str,
+    stdin_payload: Vec<u8>,
+    request_tty: bool,
+    tx: mpsc::Sender<Result<ExecSandboxEvent, Status>>,
+) -> Result<i32, Status> {
+    // Defense-in-depth: validate command at the transport boundary.
+    if command.as_bytes().contains(&0) {
+        return Err(Status::invalid_argument(
+            "command contains null bytes at transport boundary",
+        ));
+    }
+    if command.len() > MAX_COMMAND_STRING_LEN {
+        return Err(Status::invalid_argument(format!(
+            "command exceeds {MAX_COMMAND_STRING_LEN} byte limit at transport boundary"
+        )));
+    }
+
+    let stream = TcpStream::connect(("127.0.0.1", local_proxy_port))
+        .await
+        .map_err(|e| Status::internal(format!("failed to connect to ssh proxy: {e}")))?;
+
+    let config = Arc::new(russh::client::Config::default());
+    let mut client = russh::client::connect_stream(config, stream, SandboxSshClientHandler)
+        .await
+        .map_err(|e| Status::internal(format!("failed to establish ssh transport: {e}")))?;
+
+    match client
+        .authenticate_none("sandbox")
+        .await
+        .map_err(|e| Status::internal(format!("failed to authenticate ssh session: {e}")))?
+    {
+        AuthResult::Success => {}
+        AuthResult::Failure { .. } => {
+            return Err(Status::permission_denied(
+                "ssh authentication rejected by sandbox",
+            ));
+        }
+    }
+
+    let mut channel = client
+        .channel_open_session()
+        .await
+        .map_err(|e| Status::internal(format!("failed to open ssh channel: {e}")))?;
+
+    if request_tty {
+        channel
+            .request_pty(false, "xterm-256color", 0, 0, 0, 0, &[])
+            .await
+            .map_err(|e| Status::internal(format!("failed to allocate PTY: {e}")))?;
+    }
+
+    channel
+        .exec(true, command.as_bytes())
+        .await
+        .map_err(|e| Status::internal(format!("failed to execute command over ssh: {e}")))?;
+
+    if !stdin_payload.is_empty() {
+        channel
+            .data(std::io::Cursor::new(stdin_payload))
+            .await
+            .map_err(|e| Status::internal(format!("failed to send ssh stdin payload: {e}")))?;
+    }
+
+    channel
+        .eof()
+        .await
+        .map_err(|e| Status::internal(format!("failed to close ssh stdin: {e}")))?;
+
+    let mut exit_code: Option<i32> = None;
+    while let Some(msg) = channel.wait().await {
+        match msg {
+            ChannelMsg::Data { data } => {
+                let _ = tx
+                    .send(Ok(ExecSandboxEvent {
+                        payload: Some(openshell_core::proto::exec_sandbox_event::Payload::Stdout(
+                            ExecSandboxStdout {
+                                data: data.to_vec(),
+                            },
+                        )),
+                    }))
+                    .await;
+            }
+            ChannelMsg::ExtendedData { data, .. } => {
+                let _ = tx
+                    .send(Ok(ExecSandboxEvent {
+                        payload: Some(openshell_core::proto::exec_sandbox_event::Payload::Stderr(
+                            ExecSandboxStderr {
+                                data: data.to_vec(),
+                            },
+                        )),
+                    }))
+                    .await;
+            }
+            ChannelMsg::ExitStatus { exit_status } => {
+                let converted = i32::try_from(exit_status).unwrap_or(i32::MAX);
+                exit_code = Some(converted);
+            }
+            ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+
+    let _ = channel.close().await;
+    let _ = client
+        .disconnect(russh::Disconnect::ByApplication, "exec complete", "en")
+        .await;
+
+    Ok(exit_code.unwrap_or(1))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compute::new_test_runtime;
+    use crate::persistence::Store;
+    use crate::sandbox_index::SandboxIndex;
+    use crate::sandbox_watch::SandboxWatchBus;
+    use crate::supervisor_session::SupervisorSessionRegistry;
+    use crate::tracing_bus::TracingLogBus;
+    use openshell_core::Config;
+    use openshell_core::proto::datamodel::v1::ObjectMeta;
+    use std::collections::HashMap;
+
+    // ---- shell_escape ----
+
+    #[test]
+    fn shell_escape_safe_chars_pass_through() {
+        assert_eq!(shell_escape("ls").unwrap(), "ls");
+        assert_eq!(shell_escape("/usr/bin/python").unwrap(), "/usr/bin/python");
+        assert_eq!(shell_escape("file.txt").unwrap(), "file.txt");
+        assert_eq!(shell_escape("my-cmd_v2").unwrap(), "my-cmd_v2");
+    }
+
+    #[test]
+    fn shell_escape_empty_string() {
+        assert_eq!(shell_escape("").unwrap(), "''");
+    }
+
+    #[test]
+    fn shell_escape_wraps_unsafe_chars() {
+        assert_eq!(shell_escape("hello world").unwrap(), "'hello world'");
+        assert_eq!(shell_escape("$(id)").unwrap(), "'$(id)'");
+        assert_eq!(shell_escape("; rm -rf /").unwrap(), "'; rm -rf /'");
+    }
+
+    #[test]
+    fn shell_escape_handles_single_quotes() {
+        assert_eq!(shell_escape("it's").unwrap(), "'it'\"'\"'s'");
+    }
+
+    #[test]
+    fn shell_escape_rejects_null_bytes() {
+        assert!(shell_escape("hello\x00world").is_err());
+    }
+
+    #[test]
+    fn shell_escape_rejects_newlines() {
+        assert!(shell_escape("line1\nline2").is_err());
+        assert!(shell_escape("line1\rline2").is_err());
+        assert!(shell_escape("line1\r\nline2").is_err());
+    }
+
+    // ---- build_remote_exec_command ----
+
+    #[test]
+    fn build_remote_exec_command_basic() {
+        use openshell_core::proto::ExecSandboxRequest;
+        let req = ExecSandboxRequest {
+            sandbox_id: "test".to_string(),
+            command: vec!["ls".to_string(), "-la".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(build_remote_exec_command(&req).unwrap(), "ls -la");
+    }
+
+    #[test]
+    fn build_remote_exec_command_with_env_and_workdir() {
+        use openshell_core::proto::ExecSandboxRequest;
+        let req = ExecSandboxRequest {
+            sandbox_id: "test".to_string(),
+            command: vec![
+                "python".to_string(),
+                "-c".to_string(),
+                "print('ok')".to_string(),
+            ],
+            environment: std::iter::once(("HOME".to_string(), "/home/user".to_string())).collect(),
+            workdir: "/workspace".to_string(),
+            ..Default::default()
+        };
+        let cmd = build_remote_exec_command(&req).unwrap();
+        assert!(cmd.starts_with("cd /workspace && "));
+        assert!(cmd.contains("HOME=/home/user"));
+        assert!(cmd.contains("'print('\"'\"'ok'\"'\"')'"));
+    }
+
+    #[test]
+    fn build_remote_exec_command_rejects_null_bytes_in_args() {
+        use openshell_core::proto::ExecSandboxRequest;
+        let req = ExecSandboxRequest {
+            sandbox_id: "test".to_string(),
+            command: vec!["echo".to_string(), "hello\x00world".to_string()],
+            ..Default::default()
+        };
+        assert!(build_remote_exec_command(&req).is_err());
+    }
+
+    #[test]
+    fn build_remote_exec_command_rejects_newlines_in_workdir() {
+        use openshell_core::proto::ExecSandboxRequest;
+        let req = ExecSandboxRequest {
+            sandbox_id: "test".to_string(),
+            command: vec!["ls".to_string()],
+            workdir: "/tmp\nmalicious".to_string(),
+            ..Default::default()
+        };
+        assert!(build_remote_exec_command(&req).is_err());
+    }
+
+    #[test]
+    fn tcp_forward_init_allows_loopback_targets() {
+        for host in ["127.0.0.1", "::1", "localhost"] {
+            let init = TcpForwardInit {
+                sandbox_id: "sbx".to_string(),
+                service_id: String::new(),
+                target: Some(tcp_forward_init::Target::Tcp(TcpRelayTarget {
+                    host: host.to_string(),
+                    port: 8080,
+                })),
+                authorization_token: String::new(),
+            };
+            validate_tcp_forward_init(&init).expect("loopback target should pass");
+        }
+    }
+
+    #[test]
+    fn tcp_forward_init_allows_ssh_target() {
+        let init = TcpForwardInit {
+            sandbox_id: "sbx".to_string(),
+            target: Some(tcp_forward_init::Target::Ssh(SshRelayTarget::default())),
+            ..Default::default()
+        };
+        match validate_tcp_forward_init(&init).expect("ssh target should pass") {
+            relay_open::Target::Ssh(_) => {}
+            other @ relay_open::Target::Tcp(_) => panic!("expected SSH target, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tcp_forward_init_rejects_non_loopback_targets() {
+        let init = TcpForwardInit {
+            sandbox_id: "sbx".to_string(),
+            service_id: String::new(),
+            target: Some(tcp_forward_init::Target::Tcp(TcpRelayTarget {
+                host: "example.com".to_string(),
+                port: 8080,
+            })),
+            authorization_token: String::new(),
+        };
+        assert_eq!(
+            validate_tcp_forward_init(&init)
+                .expect_err("hostname rejected")
+                .message(),
+            "tcp target host must be loopback"
+        );
+    }
+
+    #[test]
+    fn tcp_forward_init_rejects_invalid_port() {
+        let init = TcpForwardInit {
+            sandbox_id: "sbx".to_string(),
+            service_id: String::new(),
+            target: Some(tcp_forward_init::Target::Tcp(TcpRelayTarget {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+            })),
+            authorization_token: String::new(),
+        };
+        assert_eq!(
+            validate_tcp_forward_init(&init)
+                .expect_err("zero port rejected")
+                .message(),
+            "tcp target port must be between 1 and 65535"
+        );
+    }
+
+    #[test]
+    fn tcp_forward_init_requires_target() {
+        let init = TcpForwardInit {
+            sandbox_id: "sbx".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_tcp_forward_init(&init)
+                .expect_err("missing target rejected")
+                .message(),
+            "tcp forward target is required"
+        );
+    }
+
+    // ---- petname / generate_name ----
+
+    #[test]
+    fn sandbox_name_defaults_to_petname_format() {
+        for _ in 0..50 {
+            let name = petname::petname(2, "-").expect("petname should produce a name");
+            let parts: Vec<&str> = name.split('-').collect();
+            assert_eq!(
+                parts.len(),
+                2,
+                "expected two hyphen-separated words, got: {name}"
+            );
+            for part in &parts {
+                assert!(
+                    !part.is_empty() && part.chars().all(|c| c.is_ascii_lowercase()),
+                    "each word should be non-empty lowercase ascii: {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn generate_name_fallback_is_valid() {
+        for _ in 0..50 {
+            let name = generate_name();
+            assert_eq!(name.len(), 6, "unexpected length for fallback name: {name}");
+            assert!(
+                name.chars().all(|c| c.is_ascii_lowercase()),
+                "fallback name should be all lowercase: {name}"
+            );
+        }
+    }
+
+    async fn test_server_state() -> Arc<ServerState> {
+        let store = Arc::new(Store::connect("sqlite::memory:").await.unwrap());
+        let compute = new_test_runtime(store.clone()).await;
+        Arc::new(ServerState::new(
+            Config::new(None)
+                .with_database_url("sqlite::memory:")
+                .with_ssh_handshake_secret("test-secret"),
+            store,
+            compute,
+            SandboxIndex::new(),
+            SandboxWatchBus::new(),
+            TracingLogBus::new(),
+            Arc::new(SupervisorSessionRegistry::new()),
+            None,
+        ))
+    }
+
+    fn test_provider(name: &str, provider_type: &str) -> Provider {
+        Provider {
+            metadata: Some(ObjectMeta {
+                id: format!("provider-{name}"),
+                name: name.to_string(),
+                created_at_ms: 1_000_000,
+                labels: HashMap::new(),
+            }),
+            r#type: provider_type.to_string(),
+            credentials: std::iter::once(("TOKEN".to_string(), "secret".to_string())).collect(),
+            config: HashMap::new(),
+        }
+    }
+
+    fn test_sandbox(name: &str, providers: Vec<String>) -> Sandbox {
+        Sandbox {
+            metadata: Some(ObjectMeta {
+                id: format!("sandbox-{name}"),
+                name: name.to_string(),
+                created_at_ms: 1_000_000,
+                labels: std::iter::once(("team".to_string(), "agents".to_string())).collect(),
+            }),
+            spec: Some(openshell_core::proto::SandboxSpec {
+                log_level: "debug".to_string(),
+                policy: Some(openshell_core::proto::SandboxPolicy::default()),
+                providers,
+                ..Default::default()
+            }),
+            phase: SandboxPhase::Ready as i32,
+            current_policy_version: 7,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn attach_sandbox_provider_persists_current_provider_list() {
+        let state = test_server_state().await;
+        state
+            .store
+            .put_message(&test_provider("work-github", "github"))
+            .await
+            .unwrap();
+        state
+            .store
+            .put_message(&test_sandbox("work", Vec::new()))
+            .await
+            .unwrap();
+
+        let response = handle_attach_sandbox_provider(
+            &state,
+            Request::new(AttachSandboxProviderRequest {
+                sandbox_name: "work".to_string(),
+                provider_name: "work-github".to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+        assert!(response.attached);
+        let sandbox = state
+            .store
+            .get_message_by_name::<Sandbox>("work")
+            .await
+            .unwrap()
+            .unwrap();
+        let spec = sandbox.spec.unwrap();
+        assert_eq!(spec.providers, vec!["work-github"]);
+        assert_eq!(spec.log_level, "debug");
+        assert_eq!(sandbox.phase, SandboxPhase::Ready as i32);
+        assert_eq!(sandbox.current_policy_version, 7);
+    }
+
+    #[tokio::test]
+    async fn attach_sandbox_provider_is_idempotent_and_avoids_duplicates() {
+        let state = test_server_state().await;
+        state
+            .store
+            .put_message(&test_provider("work-github", "github"))
+            .await
+            .unwrap();
+        state
+            .store
+            .put_message(&test_sandbox(
+                "work",
+                vec!["work-github".to_string(), "work-github".to_string()],
+            ))
+            .await
+            .unwrap();
+
+        let response = handle_attach_sandbox_provider(
+            &state,
+            Request::new(AttachSandboxProviderRequest {
+                sandbox_name: "work".to_string(),
+                provider_name: "work-github".to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+        assert!(!response.attached);
+        let providers = state
+            .store
+            .get_message_by_name::<Sandbox>("work")
+            .await
+            .unwrap()
+            .unwrap()
+            .spec
+            .unwrap()
+            .providers;
+        assert_eq!(providers, vec!["work-github"]);
+    }
+
+    #[tokio::test]
+    async fn detach_sandbox_provider_is_idempotent_and_removes_all_matches() {
+        let state = test_server_state().await;
+        state
+            .store
+            .put_message(&test_sandbox(
+                "work",
+                vec![
+                    "work-github".to_string(),
+                    "other".to_string(),
+                    "work-github".to_string(),
+                ],
+            ))
+            .await
+            .unwrap();
+
+        let response = handle_detach_sandbox_provider(
+            &state,
+            Request::new(DetachSandboxProviderRequest {
+                sandbox_name: "work".to_string(),
+                provider_name: "work-github".to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+        assert!(response.detached);
+        let providers = state
+            .store
+            .get_message_by_name::<Sandbox>("work")
+            .await
+            .unwrap()
+            .unwrap()
+            .spec
+            .unwrap()
+            .providers;
+        assert_eq!(providers, vec!["other"]);
+
+        let response = handle_detach_sandbox_provider(
+            &state,
+            Request::new(DetachSandboxProviderRequest {
+                sandbox_name: "work".to_string(),
+                provider_name: "work-github".to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(!response.detached);
+    }
+
+    #[tokio::test]
+    async fn list_sandbox_providers_returns_attached_provider_records() {
+        let state = test_server_state().await;
+        state
+            .store
+            .put_message(&test_provider("work-github", "github"))
+            .await
+            .unwrap();
+        state
+            .store
+            .put_message(&test_sandbox("work", vec!["work-github".to_string()]))
+            .await
+            .unwrap();
+
+        let response = handle_list_sandbox_providers(
+            &state,
+            Request::new(ListSandboxProvidersRequest {
+                sandbox_name: "work".to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+        assert_eq!(response.providers.len(), 1);
+        assert_eq!(response.providers[0].r#type, "github");
+        assert_eq!(
+            response.providers[0].credentials.get("TOKEN"),
+            Some(&"REDACTED".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_sandbox_provider_validates_provider_exists() {
+        let state = test_server_state().await;
+        state
+            .store
+            .put_message(&test_sandbox("work", Vec::new()))
+            .await
+            .unwrap();
+
+        let err = handle_attach_sandbox_provider(
+            &state,
+            Request::new(AttachSandboxProviderRequest {
+                sandbox_name: "work".to_string(),
+                provider_name: "missing".to_string(),
+            }),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    }
+}

@@ -19,13 +19,14 @@ tokio = { version = "1.43", features = ["full"] }
 # gRPC/Protobuf
 tonic = "0.12"
 tonic-build = "0.12"
+prost-build = "0.13"
 prost = "0.13"
 prost-types = "0.13"
 
 # HTTP server
 axum = { version = "0.8", features = ["ws"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["cors", "trace"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "request-id"] }
 hyper = { version = "1.6", features = ["full"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
 http = "1.2"
@@ -58,6 +59,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"
 
+# Metrics
+metrics = "0.24"
+metrics-exporter-prometheus = { version = "0.18", default-features = false, features = ["http-listener"] }
+
 # Unix/Process
 nix = { version = "0.29", features = ["signal", "process", "user", "fs", "term"] }
 
@@ -65,9 +70,10 @@ nix = { version = "0.29", features = ["signal", "process", "user", "fs", "term"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yml = "0.0.12"
+apollo-parser = "0.8.5"
 
 # HTTP client
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 
 # WebSocket
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
@@ -75,12 +81,23 @@ tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
 # Clipboard (OSC 52)
 base64 = "0.22"
 
+# Crypto / Auth
+sha2 = "0.10"
+rand = "0.9"
+jsonwebtoken = "9"
+getrandom = "0.3"
+
+# Filesystem embedding
+include_dir = "0.7"
+
+# Glob matching
+glob = "0.3"
+
 # Utilities
 futures = "0.3"
 bytes = "1"
 pin-project-lite = "0.2"
 tokio-stream = "0.1"
-protobuf-src = "1.1.0"
 url = "2"
 
 # Database
@@ -93,6 +110,9 @@ k8s-openapi = { version = "0.21.1", features = ["v1_26"] }
 
 # IDs
 uuid = { version = "1.10", features = ["v4"] }
+
+# SMT solver (uses system libz3; enable z3/bundled via the prover's bundled-z3 feature for local dev without system z3)
+z3 = "0.19"
 
 [workspace.lints.rust]
 unsafe_code = "warn"
@@ -129,3 +149,9 @@ strip = true
 [profile.dev]
 # Faster compile times for dev builds
 debug = 1
+
+# Compile build scripts and proc-macros with optimizations so they run faster.
+# This speeds up tonic-build, clap derive, serde derive, etc. at the cost of a
+# one-time slower compilation of those crates.
+[profile.dev.build-override]
+opt-level = 2

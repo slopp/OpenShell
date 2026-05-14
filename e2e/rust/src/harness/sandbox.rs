@@ -25,7 +25,11 @@ fn extract_sandbox_name(output: &str) -> Option<String> {
 }
 
 /// Default timeout for waiting for a sandbox to become ready.
-const SANDBOX_READY_TIMEOUT: Duration = Duration::from_secs(300);
+/// In VM mode, the overlayfs snapshotter re-extracts all image layers
+/// from the content store on every boot (~250s for the 1GB sandbox
+/// base image), so 600s accommodates extraction + workspace-init + pod
+/// startup.
+const SANDBOX_READY_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// RAII guard that deletes a sandbox on drop.
 ///
@@ -70,9 +74,11 @@ impl SandboxGuard {
         }
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-        let output = cmd
-            .output()
+        let output = timeout(SANDBOX_READY_TIMEOUT, cmd.output())
             .await
+            .map_err(|_| {
+                format!("sandbox create timed out after {SANDBOX_READY_TIMEOUT:?}")
+            })?
             .map_err(|e| format!("failed to spawn openshell: {e}"))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -147,10 +153,10 @@ impl SandboxGuard {
                 accumulated.push('\n');
 
                 // Try to extract the sandbox name from the header.
-                if name.is_none() {
-                    if let Some(n) = extract_sandbox_name(&accumulated) {
-                        name = Some(n);
-                    }
+                if name.is_none()
+                    && let Some(n) = extract_sandbox_name(&accumulated)
+                {
+                    name = Some(n);
                 }
 
                 // Check for the ready marker.
@@ -222,9 +228,13 @@ impl SandboxGuard {
             .args(command);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-        let output = cmd
-            .output()
+        let output = timeout(SANDBOX_READY_TIMEOUT, cmd.output())
             .await
+            .map_err(|_| {
+                format!(
+                    "sandbox create --upload timed out after {SANDBOX_READY_TIMEOUT:?}"
+                )
+            })?
             .map_err(|e| format!("failed to spawn openshell: {e}"))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -332,6 +342,52 @@ impl SandboxGuard {
         if !output.status.success() {
             return Err(format!(
                 "sandbox upload (with gitignore) failed (exit {:?}):\n{combined}",
+                output.status.code()
+            ));
+        }
+
+        Ok(combined)
+    }
+
+    /// Run a one-shot command inside the sandbox via `openshell sandbox exec`.
+    ///
+    /// Used by tests that need to pre-populate sandbox-side state (create
+    /// files, symlinks, directories) without going through the upload flow.
+    /// Stdout and stderr are captured and returned together; PTY allocation
+    /// is disabled so the call is suitable for non-interactive setups.
+    ///
+    /// # Arguments
+    ///
+    /// * `argv` — Command and arguments to execute (passed after `--`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the CLI exits non-zero.
+    pub async fn exec(&self, argv: &[&str]) -> Result<String, String> {
+        let mut cmd = openshell_cmd();
+        cmd.arg("sandbox")
+            .arg("exec")
+            .arg("--name")
+            .arg(&self.name)
+            .arg("--no-tty")
+            .arg("--");
+        for arg in argv {
+            cmd.arg(arg);
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let output = cmd
+            .output()
+            .await
+            .map_err(|e| format!("failed to spawn openshell exec: {e}"))?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let combined = format!("{stdout}{stderr}");
+
+        if !output.status.success() {
+            return Err(format!(
+                "sandbox exec failed (exit {:?}):\n{combined}",
                 output.status.code()
             ));
         }

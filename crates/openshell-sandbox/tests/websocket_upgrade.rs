@@ -1,6 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#![allow(
+    clippy::match_same_arms,
+    clippy::cast_possible_truncation,
+    clippy::doc_markdown,
+    reason = "Integration test: dual-arm patterns and small-payload casts are idiomatic in test setup."
+)]
+
 //! Integration test: WebSocket upgrade through the L7 relay.
 //!
 //! Spins up a dummy WebSocket echo server, connects a client through the
@@ -111,13 +118,13 @@ async fn websocket_upgrade_through_l7_relay_exchanges_message() {
 
     // Run the relay in a background task (simulates what relay_rest does)
     let relay_handle = tokio::spawn(async move {
-        let outcome = RestProvider
+        let outcome = RestProvider::default()
             .relay(&req, &mut client_proxy, &mut upstream)
             .await
             .expect("relay should succeed");
 
         match outcome {
-            RelayOutcome::Upgraded { overflow } => {
+            RelayOutcome::Upgraded { overflow, .. } => {
                 // This is what handle_upgrade() does in relay.rs
                 if !overflow.is_empty() {
                     client_proxy.write_all(&overflow).await.unwrap();
@@ -239,7 +246,7 @@ async fn normal_http_request_still_works_after_relay_changes() {
 
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        RestProvider.relay(&req, &mut client_proxy, &mut upstream),
+        RestProvider::default().relay(&req, &mut client_proxy, &mut upstream),
     )
     .await
     .expect("should not deadlock")

@@ -7,6 +7,7 @@ mod event;
 pub mod theme;
 mod ui;
 
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -17,6 +18,7 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use miette::{IntoDiagnostic, Result};
+use openshell_core::metadata::{ObjectId, ObjectLabels, ObjectName};
 use openshell_core::proto::open_shell_client::OpenShellClient;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -32,9 +34,9 @@ const SPLASH_DURATION: Duration = Duration::from_secs(3);
 // Re-export for use by the CLI crate.
 pub use theme::ThemeMode;
 
-/// Launch the OpenShell TUI.
+/// Launch the `OpenShell` TUI.
 ///
-/// `channel` must be a connected gRPC channel to the OpenShell gateway.
+/// `channel` must be a connected gRPC channel to the `OpenShell` gateway.
 /// `theme_mode` selects the color theme: `Auto` detects the terminal
 /// background, `Dark`/`Light` forces a specific palette.
 pub async fn run(
@@ -187,13 +189,13 @@ pub async fn run(
                         .next()
                         .cloned()
                         .unwrap_or_default();
-                    let masked = if let Some(val) = provider.credentials.values().next() {
-                        mask_secret(val)
-                    } else {
-                        "-".to_string()
-                    };
+                    let masked = provider
+                        .credentials
+                        .values()
+                        .next()
+                        .map_or_else(|| "-".to_string(), |val| mask_secret(val));
                     app.provider_detail = Some(app::ProviderDetailView {
-                        name: provider.name.clone(),
+                        name: provider.object_name().to_string(),
                         provider_type: provider.r#type.clone(),
                         credential_key: cred_key,
                         masked_value: masked,
@@ -312,12 +314,11 @@ pub async fn run(
             },
             Some(Event::Tick) => {
                 // Auto-dismiss splash after SPLASH_DURATION.
-                if app.screen == Screen::Splash {
-                    if let Some(start) = app.splash_start {
-                        if start.elapsed() >= SPLASH_DURATION {
-                            app.dismiss_splash();
-                        }
-                    }
+                if app.screen == Screen::Splash
+                    && let Some(start) = app.splash_start
+                    && start.elapsed() >= SPLASH_DURATION
+                {
+                    app.dismiss_splash();
                 }
 
                 refresh_gateway_list(&mut app);
@@ -337,90 +338,90 @@ pub async fn run(
             }
             Some(Event::Redraw) => {
                 // Check if a buffered sandbox CreateResult is ready to finalize.
-                if let Some(form) = app.create_form.as_ref() {
-                    if form.create_result.is_some() {
-                        let elapsed = form
-                            .anim_start
-                            .map_or(app::MIN_CREATING_DISPLAY, |s| s.elapsed());
-                        if elapsed >= app::MIN_CREATING_DISPLAY {
-                            let result = app
-                                .create_form
-                                .as_mut()
-                                .and_then(|f| f.create_result.take());
-                            if let Some(h) = app.anim_handle.take() {
-                                h.abort();
-                            }
-                            match result {
-                                Some(Ok(name)) => {
-                                    app.create_form = None;
-                                    let ports = std::mem::take(&mut app.pending_forward_ports);
-                                    let command = std::mem::take(&mut app.pending_exec_command);
-                                    let port_info = if ports.is_empty() {
-                                        String::new()
-                                    } else {
-                                        let list = ports
-                                            .iter()
-                                            .map(|p| p.to_string())
-                                            .collect::<Vec<_>>()
-                                            .join(", ");
-                                        format!(" (forwarding port(s) {list})")
-                                    };
-                                    app.status_text = format!("Created sandbox: {name}{port_info}");
-                                    refresh_sandboxes(&mut app).await;
+                if let Some(form) = app.create_form.as_ref()
+                    && form.create_result.is_some()
+                {
+                    let elapsed = form
+                        .anim_start
+                        .map_or(app::MIN_CREATING_DISPLAY, |s| s.elapsed());
+                    if elapsed >= app::MIN_CREATING_DISPLAY {
+                        let result = app
+                            .create_form
+                            .as_mut()
+                            .and_then(|f| f.create_result.take());
+                        if let Some(h) = app.anim_handle.take() {
+                            h.abort();
+                        }
+                        match result {
+                            Some(Ok(name)) => {
+                                app.create_form = None;
+                                let ports = std::mem::take(&mut app.pending_forward_ports);
+                                let command = std::mem::take(&mut app.pending_exec_command);
+                                let port_info = if ports.is_empty() {
+                                    String::new()
+                                } else {
+                                    let list = ports
+                                        .iter()
+                                        .map(ToString::to_string)
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    format!(" (forwarding port(s) {list})")
+                                };
+                                app.status_text = format!("Created sandbox: {name}{port_info}");
+                                refresh_sandboxes(&mut app).await;
 
-                                    // If a command was specified, suspend TUI and exec it.
-                                    if !command.is_empty() {
-                                        handle_exec_command(
-                                            &mut app,
-                                            &mut terminal,
-                                            &events,
-                                            &name,
-                                            &command,
-                                        )
-                                        .await;
-                                    }
+                                // If a command was specified, suspend TUI and exec it.
+                                if !command.is_empty() {
+                                    handle_exec_command(
+                                        &mut app,
+                                        &mut terminal,
+                                        &events,
+                                        &name,
+                                        &command,
+                                    )
+                                    .await;
                                 }
-                                Some(Err(msg)) => {
-                                    if let Some(form) = app.create_form.as_mut() {
-                                        form.phase = app::CreatePhase::Form;
-                                        form.anim_start = None;
-                                        form.status = Some(format!("Create failed: {msg}"));
-                                    }
-                                }
-                                None => {}
                             }
+                            Some(Err(msg)) => {
+                                if let Some(form) = app.create_form.as_mut() {
+                                    form.phase = app::CreatePhase::Form;
+                                    form.anim_start = None;
+                                    form.status = Some(format!("Create failed: {msg}"));
+                                }
+                            }
+                            None => {}
                         }
                     }
                 }
                 // Check if a buffered provider CreateResult is ready to finalize.
-                if let Some(form) = app.create_provider_form.as_ref() {
-                    if form.create_result.is_some() {
-                        let elapsed = form
-                            .anim_start
-                            .map_or(app::MIN_CREATING_DISPLAY, |s| s.elapsed());
-                        if elapsed >= app::MIN_CREATING_DISPLAY {
-                            let result = app
-                                .create_provider_form
-                                .as_mut()
-                                .and_then(|f| f.create_result.take());
-                            if let Some(h) = app.anim_handle.take() {
-                                h.abort();
+                if let Some(form) = app.create_provider_form.as_ref()
+                    && form.create_result.is_some()
+                {
+                    let elapsed = form
+                        .anim_start
+                        .map_or(app::MIN_CREATING_DISPLAY, |s| s.elapsed());
+                    if elapsed >= app::MIN_CREATING_DISPLAY {
+                        let result = app
+                            .create_provider_form
+                            .as_mut()
+                            .and_then(|f| f.create_result.take());
+                        if let Some(h) = app.anim_handle.take() {
+                            h.abort();
+                        }
+                        match result {
+                            Some(Ok(name)) => {
+                                app.create_provider_form = None;
+                                app.status_text = format!("Created provider: {name}");
+                                refresh_providers(&mut app).await;
                             }
-                            match result {
-                                Some(Ok(name)) => {
-                                    app.create_provider_form = None;
-                                    app.status_text = format!("Created provider: {name}");
-                                    refresh_providers(&mut app).await;
+                            Some(Err(msg)) => {
+                                if let Some(form) = app.create_provider_form.as_mut() {
+                                    form.phase = app::CreateProviderPhase::EnterKey;
+                                    form.anim_start = None;
+                                    form.status = Some(format!("Create failed: {msg}"));
                                 }
-                                Some(Err(msg)) => {
-                                    if let Some(form) = app.create_provider_form.as_mut() {
-                                        form.phase = app::CreateProviderPhase::EnterKey;
-                                        form.anim_start = None;
-                                        form.status = Some(format!("Create failed: {msg}"));
-                                    }
-                                }
-                                None => {}
                             }
+                            None => {}
                         }
                     }
                 }
@@ -593,7 +594,7 @@ fn spawn_log_stream(app: &mut App, tx: mpsc::UnboundedSender<Event>) {
                     source: String::new(),
                     target: String::new(),
                     message: format!("Failed to fetch logs: {}", e.message()),
-                    fields: Default::default(),
+                    fields: HashMap::default(),
                 }]));
                 return;
             }
@@ -604,7 +605,7 @@ fn spawn_log_stream(app: &mut App, tx: mpsc::UnboundedSender<Event>) {
                     source: String::new(),
                     target: String::new(),
                     message: "Timed out fetching logs.".into(),
-                    fields: Default::default(),
+                    fields: HashMap::default(),
                 }]));
                 return;
             }
@@ -620,24 +621,20 @@ fn spawn_log_stream(app: &mut App, tx: mpsc::UnboundedSender<Event>) {
             ..Default::default()
         };
 
-        let resp =
-            match tokio::time::timeout(Duration::from_secs(5), client.watch_sandbox(req)).await {
-                Ok(Ok(r)) => r,
-                Ok(Err(_)) | Err(_) => return, // Silently stop — user can re-enter logs.
-            };
+        // Silently stop — user can re-enter logs.
+        let Ok(Ok(resp)) =
+            tokio::time::timeout(Duration::from_secs(5), client.watch_sandbox(req)).await
+        else {
+            return;
+        };
 
         let mut stream = resp.into_inner();
-        loop {
-            match stream.message().await {
-                Ok(Some(event)) => {
-                    if let Some(openshell_core::proto::sandbox_stream_event::Payload::Log(log)) =
-                        event.payload
-                    {
-                        let line = proto_to_log_line(log);
-                        let _ = tx.send(Event::LogLines(vec![line]));
-                    }
-                }
-                _ => break, // Stream ended or error.
+        while let Ok(Some(event)) = stream.message().await {
+            if let Some(openshell_core::proto::sandbox_stream_event::Payload::Log(log)) =
+                event.payload
+            {
+                let line = proto_to_log_line(log);
+                let _ = tx.send(Event::LogLines(vec![line]));
             }
         }
     });
@@ -716,13 +713,10 @@ async fn fetch_sandbox_detail(app: &mut App) {
             Ok(Ok(resp)) => {
                 if let Some(sandbox) = resp.into_inner().sandbox {
                     if let Some(spec) = &sandbox.spec {
-                        app.sandbox_providers_list = spec.providers.clone();
+                        app.sandbox_providers_list.clone_from(&spec.providers);
                     }
-                    if sandbox.id.is_empty() {
-                        None
-                    } else {
-                        Some(sandbox.id)
-                    }
+                    let id = sandbox.object_id().to_string();
+                    if id.is_empty() { None } else { Some(id) }
                 } else {
                     None
                 }
@@ -798,13 +792,14 @@ async fn handle_shell_connect(
             name: sandbox_name.clone(),
         };
         match tokio::time::timeout(Duration::from_secs(5), app.client.get_sandbox(req)).await {
-            Ok(Ok(resp)) => match resp.into_inner().sandbox {
-                Some(s) => s.id,
-                None => {
+            Ok(Ok(resp)) => {
+                if let Some(s) = resp.into_inner().sandbox {
+                    s.object_id().to_string()
+                } else {
                     app.status_text = "sandbox not found".to_string();
                     return;
                 }
-            },
+            }
             Ok(Err(e)) => {
                 app.status_text = format!("failed to get sandbox: {}", e.message());
                 return;
@@ -834,16 +829,17 @@ async fn handle_shell_connect(
             }
         }
     };
+    if let Err(err) = validate_ssh_session_response(&session) {
+        app.status_text = format!("gateway returned invalid SSH session response: {err}");
+        return;
+    }
 
     // Step 3: Resolve gateway address (handle loopback override).
     #[allow(clippy::cast_possible_truncation)]
     let gateway_port_u16 = session.gateway_port as u16;
     let (gateway_host, gateway_port) =
         resolve_ssh_gateway(&session.gateway_host, gateway_port_u16, &app.endpoint);
-    let gateway_url = format!(
-        "{}://{}:{gateway_port}{}",
-        session.gateway_scheme, gateway_host, session.connect_path
-    );
+    let gateway_url = format_gateway_url(&session.gateway_scheme, &gateway_host, gateway_port);
 
     // Step 4: Build the ProxyCommand using our own binary.
     let exe = match std::env::current_exe() {
@@ -853,11 +849,12 @@ async fn handle_shell_connect(
             return;
         }
     };
-    let exe_str = shell_escape(&exe.to_string_lossy());
-    let gateway = shell_escape(&app.gateway_name);
-    let proxy_command = format!(
-        "{exe_str} ssh-proxy --gateway {gateway_url} --sandbox-id {} --token {} --gateway-name {gateway}",
-        session.sandbox_id, session.token,
+    let proxy_command = build_proxy_command(
+        &exe.to_string_lossy(),
+        &gateway_url,
+        &session.sandbox_id,
+        &session.token,
+        &app.gateway_name,
     );
     // Step 5: Build the SSH command.
     let mut command = std::process::Command::new("ssh");
@@ -942,13 +939,14 @@ async fn handle_exec_command(
             name: sandbox_name.to_string(),
         };
         match tokio::time::timeout(Duration::from_secs(5), app.client.get_sandbox(req)).await {
-            Ok(Ok(resp)) => match resp.into_inner().sandbox {
-                Some(s) => s.id,
-                None => {
+            Ok(Ok(resp)) => {
+                if let Some(s) = resp.into_inner().sandbox {
+                    s.object_id().to_string()
+                } else {
                     app.status_text = format!("exec: sandbox {sandbox_name} not found");
                     return;
                 }
-            },
+            }
             Ok(Err(e)) => {
                 app.status_text = format!("exec: failed to get sandbox: {}", e.message());
                 return;
@@ -977,16 +975,17 @@ async fn handle_exec_command(
             }
         }
     };
+    if let Err(err) = validate_ssh_session_response(&session) {
+        app.status_text = format!("exec: gateway returned invalid SSH session response: {err}");
+        return;
+    }
 
     // Step 2: Resolve gateway and build ProxyCommand (same as handle_shell_connect).
     #[allow(clippy::cast_possible_truncation)]
     let gateway_port_u16 = session.gateway_port as u16;
     let (gateway_host, gateway_port) =
         resolve_ssh_gateway(&session.gateway_host, gateway_port_u16, &app.endpoint);
-    let gateway_url = format!(
-        "{}://{}:{gateway_port}{}",
-        session.gateway_scheme, gateway_host, session.connect_path
-    );
+    let gateway_url = format_gateway_url(&session.gateway_scheme, &gateway_host, gateway_port);
 
     let exe = match std::env::current_exe() {
         Ok(p) => p,
@@ -995,11 +994,12 @@ async fn handle_exec_command(
             return;
         }
     };
-    let exe_str = shell_escape(&exe.to_string_lossy());
-    let gateway = shell_escape(&app.gateway_name);
-    let proxy_command = format!(
-        "{exe_str} ssh-proxy --gateway {gateway_url} --sandbox-id {} --token {} --gateway-name {gateway}",
-        session.sandbox_id, session.token,
+    let proxy_command = build_proxy_command(
+        &exe.to_string_lossy(),
+        &gateway_url,
+        &session.sandbox_id,
+        &session.token,
+        &app.gateway_name,
     );
 
     // Step 3: Build SSH command — same flags as handle_shell_connect but with
@@ -1007,7 +1007,7 @@ async fn handle_exec_command(
     // remote shell parses it correctly.
     let command_str = command
         .split_whitespace()
-        .map(|word| shell_escape(word))
+        .map(shell_escape)
         .collect::<Vec<_>>()
         .join(" ");
     let mut ssh = std::process::Command::new("ssh");
@@ -1073,7 +1073,10 @@ async fn handle_exec_command(
 }
 
 // SSH utility functions are shared via openshell_core::forward.
-use openshell_core::forward::{resolve_ssh_gateway, shell_escape};
+use openshell_core::forward::{
+    build_proxy_command, format_gateway_url, resolve_ssh_gateway, shell_escape,
+    validate_ssh_session_response,
+};
 
 /// Convert a `SandboxPolicy` proto into styled ratatui lines for the policy viewer.
 fn render_policy_lines(
@@ -1197,7 +1200,7 @@ fn render_policy_lines(
                         };
                         lines.push(Line::from(vec![
                             Span::styled("      Allow: ", t.muted),
-                            Span::styled(format!("{:<6} {}", method, target), t.text),
+                            Span::styled(format!("{method:<6} {target}"), t.text),
                         ]));
                     }
                 }
@@ -1265,7 +1268,7 @@ fn spawn_create_sandbox(app: &mut App, tx: mpsc::UnboundedSender<Event>) {
     // Stash command so we can exec after sandbox creation + Ready.
     app.pending_exec_command = command;
     // Stash ports so we can include them in the status text.
-    app.pending_forward_ports = ports.clone();
+    app.pending_forward_ports.clone_from(&ports);
 
     let endpoint = app.endpoint.clone();
     let gateway_name = app.gateway_name.clone();
@@ -1274,8 +1277,9 @@ fn spawn_create_sandbox(app: &mut App, tx: mpsc::UnboundedSender<Event>) {
     tokio::spawn(async move {
         let has_custom_image = !image.is_empty();
         let template = if has_custom_image {
+            let resolved = openshell_core::image::resolve_community_image(&image);
             Some(openshell_core::proto::SandboxTemplate {
-                image,
+                image: resolved,
                 ..Default::default()
             })
         } else {
@@ -1300,14 +1304,22 @@ fn spawn_create_sandbox(app: &mut App, tx: mpsc::UnboundedSender<Event>) {
                 policy,
                 ..Default::default()
             }),
+            labels: HashMap::new(),
         };
 
         let sandbox_name =
             match tokio::time::timeout(Duration::from_secs(30), client.create_sandbox(req)).await {
-                Ok(Ok(resp)) => resp
-                    .into_inner()
-                    .sandbox
-                    .map_or_else(|| "unknown".to_string(), |s| s.name),
+                Ok(Ok(resp)) => resp.into_inner().sandbox.map_or_else(
+                    || "unknown".to_string(),
+                    |s| {
+                        let name = s.object_name().to_string();
+                        if name.is_empty() {
+                            "unknown".to_string()
+                        } else {
+                            name
+                        }
+                    },
+                ),
                 Ok(Err(e)) => {
                     let _ = tx.send(Event::CreateResult(Err(e.message().to_string())));
                     return;
@@ -1334,21 +1346,19 @@ fn spawn_create_sandbox(app: &mut App, tx: mpsc::UnboundedSender<Event>) {
                 let req = openshell_core::proto::GetSandboxRequest {
                     name: sandbox_name.clone(),
                 };
-                match client.get_sandbox(req).await {
-                    Ok(resp) => {
-                        if let Some(sandbox) = resp.into_inner().sandbox {
-                            if sandbox.phase == 2 {
-                                break sandbox.id;
-                            }
-                            if sandbox.phase == 3 {
-                                let _ = tx.send(Event::CreateResult(Err(
-                                    "sandbox entered error state".to_string(),
-                                )));
-                                return;
-                            }
-                        }
+                // Retry on transient errors.
+                if let Ok(resp) = client.get_sandbox(req).await
+                    && let Some(sandbox) = resp.into_inner().sandbox
+                {
+                    if sandbox.phase == 2 {
+                        break sandbox.object_id().to_string();
                     }
-                    Err(_) => {} // Retry on transient errors.
+                    if sandbox.phase == 3 {
+                        let _ = tx.send(Event::CreateResult(Err(
+                            "sandbox entered error state".to_string()
+                        )));
+                        return;
+                    }
                 }
             };
 
@@ -1399,16 +1409,17 @@ async fn start_port_forwards(
             }
         }
     };
+    if let Err(err) = validate_ssh_session_response(&session) {
+        tracing::warn!("gateway returned invalid SSH session response for forwards: {err}");
+        return;
+    }
 
     // Resolve gateway address.
     #[allow(clippy::cast_possible_truncation)]
     let gateway_port_u16 = session.gateway_port as u16;
     let (gateway_host, gateway_port) =
         resolve_ssh_gateway(&session.gateway_host, gateway_port_u16, endpoint);
-    let gateway_url = format!(
-        "{}://{}:{gateway_port}{}",
-        session.gateway_scheme, gateway_host, session.connect_path
-    );
+    let gateway_url = format_gateway_url(&session.gateway_scheme, &gateway_host, gateway_port);
 
     // Build ProxyCommand.
     let exe = match std::env::current_exe() {
@@ -1418,11 +1429,12 @@ async fn start_port_forwards(
             return;
         }
     };
-    let exe_str = shell_escape(&exe.to_string_lossy());
-    let gateway = shell_escape(gateway_name);
-    let proxy_command = format!(
-        "{exe_str} ssh-proxy --gateway {gateway_url} --sandbox-id {} --token {} --gateway-name {gateway}",
-        session.sandbox_id, session.token,
+    let proxy_command = build_proxy_command(
+        &exe.to_string_lossy(),
+        &gateway_url,
+        &session.sandbox_id,
+        &session.token,
+        gateway_name,
     );
 
     // Start a forward for each spec.
@@ -1540,17 +1552,28 @@ fn spawn_create_provider(app: &App, tx: mpsc::UnboundedSender<Event>) {
 
             let req = openshell_core::proto::CreateProviderRequest {
                 provider: Some(openshell_core::proto::Provider {
-                    id: String::new(),
-                    name: provider_name.clone(),
+                    metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                        id: String::new(),
+                        name: provider_name.clone(),
+                        created_at_ms: 0,
+                        labels: HashMap::new(),
+                    }),
                     r#type: ptype.clone(),
                     credentials: credentials.clone(),
-                    config: Default::default(),
+                    config: HashMap::default(),
                 }),
             };
 
             match client.create_provider(req).await {
                 Ok(resp) => {
-                    let final_name = resp.into_inner().provider.map_or(provider_name, |p| p.name);
+                    let final_name = resp.into_inner().provider.map_or(provider_name, |p| {
+                        let name = p.object_name().to_string();
+                        if name.is_empty() {
+                            "unknown".to_string()
+                        } else {
+                            name
+                        }
+                    });
                     let _ = tx.send(Event::ProviderCreateResult(Ok(final_name)));
                     return;
                 }
@@ -1614,16 +1637,20 @@ fn spawn_update_provider(app: &App, tx: mpsc::UnboundedSender<Event>) {
     let new_value = form.new_value.clone();
 
     tokio::spawn(async move {
-        let mut credentials = std::collections::HashMap::new();
+        let mut credentials = HashMap::new();
         credentials.insert(cred_key, new_value);
 
         let req = openshell_core::proto::UpdateProviderRequest {
             provider: Some(openshell_core::proto::Provider {
-                id: String::new(),
-                name: name.clone(),
+                metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                    id: String::new(),
+                    name: name.clone(),
+                    created_at_ms: 0,
+                    labels: HashMap::new(),
+                }),
                 r#type: ptype,
                 credentials,
-                config: Default::default(),
+                config: HashMap::default(),
             }),
         };
 
@@ -1847,7 +1874,10 @@ async fn refresh_providers(app: &mut App) {
         Ok(Ok(resp)) => {
             let providers = resp.into_inner().providers;
             app.provider_count = providers.len();
-            app.provider_names = providers.iter().map(|p| p.name.clone()).collect();
+            app.provider_names = providers
+                .iter()
+                .map(|p| p.object_name().to_string())
+                .collect();
             app.provider_types = providers.iter().map(|p| p.r#type.clone()).collect();
             app.provider_cred_keys = providers
                 .iter()
@@ -1928,25 +1958,25 @@ fn spawn_set_global_setting(app: &App, tx: mpsc::UnboundedSender<Event>) {
 
         let value = match kind {
             openshell_core::settings::SettingValueKind::Bool => {
-                match openshell_core::settings::parse_bool_like(&raw) {
-                    Some(v) => setting_value::Value::BoolValue(v),
-                    None => {
-                        let _ = tx.send(Event::GlobalSettingSetResult(Err(format!(
-                            "invalid bool value: {raw}"
-                        ))));
-                        return;
-                    }
+                if let Some(v) = openshell_core::settings::parse_bool_like(&raw) {
+                    setting_value::Value::BoolValue(v)
+                } else {
+                    let _ = tx.send(Event::GlobalSettingSetResult(Err(format!(
+                        "invalid bool value: {raw}"
+                    ))));
+                    return;
                 }
             }
-            openshell_core::settings::SettingValueKind::Int => match raw.parse::<i64>() {
-                Ok(v) => setting_value::Value::IntValue(v),
-                Err(_) => {
+            openshell_core::settings::SettingValueKind::Int => {
+                if let Ok(v) = raw.parse::<i64>() {
+                    setting_value::Value::IntValue(v)
+                } else {
                     let _ = tx.send(Event::GlobalSettingSetResult(Err(format!(
                         "invalid int value: {raw}"
                     ))));
                     return;
                 }
-            },
+            }
             openshell_core::settings::SettingValueKind::String => {
                 setting_value::Value::StringValue(raw)
             }
@@ -1959,6 +1989,7 @@ fn spawn_set_global_setting(app: &App, tx: mpsc::UnboundedSender<Event>) {
             setting_value: Some(SettingValue { value: Some(value) }),
             delete_setting: false,
             global: true,
+            merge_operations: vec![],
         };
 
         let result = tokio::time::timeout(Duration::from_secs(5), client.update_config(req)).await;
@@ -1993,6 +2024,7 @@ fn spawn_delete_global_setting(app: &App, tx: mpsc::UnboundedSender<Event>) {
             setting_value: None,
             delete_setting: true,
             global: true,
+            merge_operations: vec![],
         };
 
         let result = tokio::time::timeout(Duration::from_secs(5), client.update_config(req)).await;
@@ -2030,25 +2062,25 @@ fn spawn_set_sandbox_setting(app: &App, tx: mpsc::UnboundedSender<Event>) {
 
         let value = match kind {
             openshell_core::settings::SettingValueKind::Bool => {
-                match openshell_core::settings::parse_bool_like(&raw) {
-                    Some(v) => setting_value::Value::BoolValue(v),
-                    None => {
-                        let _ = tx.send(Event::SandboxSettingSetResult(Err(format!(
-                            "invalid bool value: {raw}"
-                        ))));
-                        return;
-                    }
+                if let Some(v) = openshell_core::settings::parse_bool_like(&raw) {
+                    setting_value::Value::BoolValue(v)
+                } else {
+                    let _ = tx.send(Event::SandboxSettingSetResult(Err(format!(
+                        "invalid bool value: {raw}"
+                    ))));
+                    return;
                 }
             }
-            openshell_core::settings::SettingValueKind::Int => match raw.parse::<i64>() {
-                Ok(v) => setting_value::Value::IntValue(v),
-                Err(_) => {
+            openshell_core::settings::SettingValueKind::Int => {
+                if let Ok(v) = raw.parse::<i64>() {
+                    setting_value::Value::IntValue(v)
+                } else {
                     let _ = tx.send(Event::SandboxSettingSetResult(Err(format!(
                         "invalid int value: {raw}"
                     ))));
                     return;
                 }
-            },
+            }
             openshell_core::settings::SettingValueKind::String => {
                 setting_value::Value::StringValue(raw)
             }
@@ -2061,6 +2093,7 @@ fn spawn_set_sandbox_setting(app: &App, tx: mpsc::UnboundedSender<Event>) {
             setting_value: Some(SettingValue { value: Some(value) }),
             delete_setting: false,
             global: false,
+            merge_operations: vec![],
         };
 
         let result = tokio::time::timeout(Duration::from_secs(5), client.update_config(req)).await;
@@ -2099,6 +2132,7 @@ fn spawn_delete_sandbox_setting(app: &App, tx: mpsc::UnboundedSender<Event>) {
             setting_value: None,
             delete_setting: true,
             global: false,
+            merge_operations: vec![],
         };
 
         let result = tokio::time::timeout(Duration::from_secs(5), client.update_config(req)).await;
@@ -2140,6 +2174,7 @@ async fn refresh_sandboxes(app: &mut App) {
     let req = openshell_core::proto::ListSandboxesRequest {
         limit: 100,
         offset: 0,
+        label_selector: String::new(),
     };
     let result = tokio::time::timeout(Duration::from_secs(5), app.client.list_sandboxes(req)).await;
     match result {
@@ -2152,8 +2187,14 @@ async fn refresh_sandboxes(app: &mut App) {
         Ok(Ok(resp)) => {
             let sandboxes = resp.into_inner().sandboxes;
             app.sandbox_count = sandboxes.len();
-            app.sandbox_ids = sandboxes.iter().map(|s| s.id.clone()).collect();
-            app.sandbox_names = sandboxes.iter().map(|s| s.name.clone()).collect();
+            app.sandbox_ids = sandboxes
+                .iter()
+                .map(|s| s.object_id().to_string())
+                .collect();
+            app.sandbox_names = sandboxes
+                .iter()
+                .map(|s| s.object_name().to_string())
+                .collect();
             app.sandbox_phases = sandboxes.iter().map(|s| phase_label(s.phase)).collect();
             app.sandbox_images = sandboxes
                 .iter()
@@ -2169,11 +2210,19 @@ async fn refresh_sandboxes(app: &mut App) {
                 .collect();
             app.sandbox_ages = sandboxes
                 .iter()
-                .map(|s| format_age(s.created_at_ms))
+                .map(|s| {
+                    s.metadata
+                        .as_ref()
+                        .map_or_else(|| "?".to_string(), |m| format_age(m.created_at_ms))
+                })
                 .collect();
             app.sandbox_created = sandboxes
                 .iter()
-                .map(|s| format_timestamp(s.created_at_ms))
+                .map(|s| {
+                    s.metadata
+                        .as_ref()
+                        .map_or_else(|| "?".to_string(), |m| format_timestamp(m.created_at_ms))
+                })
                 .collect();
 
             app.sandbox_policy_versions =
@@ -2183,7 +2232,21 @@ async fn refresh_sandboxes(app: &mut App) {
             let forwards = openshell_core::forward::list_forwards().unwrap_or_default();
             app.sandbox_notes = sandboxes
                 .iter()
-                .map(|s| openshell_core::forward::build_sandbox_notes(&s.name, &forwards))
+                .map(|s| {
+                    let name = s.object_name();
+                    openshell_core::forward::build_sandbox_notes(name, &forwards)
+                })
+                .collect();
+
+            // Build LABELS column from metadata.
+            app.sandbox_labels = sandboxes
+                .iter()
+                .map(|s| {
+                    s.object_labels()
+                        .as_ref()
+                        .map(app::format_labels)
+                        .unwrap_or_default()
+                })
                 .collect();
 
             if app.sandbox_selected >= app.sandbox_count && app.sandbox_count > 0 {
